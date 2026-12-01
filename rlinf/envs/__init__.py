@@ -43,6 +43,7 @@ class SupportedEnvType(Enum):
     D4RL = "d4rl"
     DIFFUSION = "diffusion"
     POLARIS = "polaris"
+    MJLAB = "mjlab"
 
     @classmethod
     def _missing_(cls, value: object) -> "SupportedEnvType | None":
@@ -185,5 +186,20 @@ def get_env_cls(env_type: str, env_cfg=None):
         from rlinf.envs.sim.polaris.polaris_env import PolarisEnv
 
         return PolarisEnv
+    elif env_type == SupportedEnvType.MJLAB:
+        from rlinf.envs.sim.mjlab import REGISTER_MJLAB_ENVS
+
+        if env_cfg is None:
+            raise ValueError(
+                "env_cfg is required for mjlab environment type. "
+                "Please provide env_cfg.init_params.id to select the task."
+            )
+        task_id = env_cfg.init_params.id
+        if task_id not in REGISTER_MJLAB_ENVS:
+            raise ValueError(
+                f"MJLab task {task_id!r} is not registered. "
+                f"Available tasks: {sorted(REGISTER_MJLAB_ENVS)}."
+            )
+        return REGISTER_MJLAB_ENVS[task_id]
     else:
         raise NotImplementedError(f"Environment type {env_type} not implemented")

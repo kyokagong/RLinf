@@ -1,0 +1,152 @@
+defaults:
+  - env/mjlab_q1@env.train
+  - env/mjlab_q1@env.eval
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - weight_syncer/patch_syncer@weight_syncer
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor, env, rollout: 0-3
+
+runner:
+  task_type: embodied
+  logger:
+    log_path: "../results"
+    project_name: rlinf
+    experiment_name: "mjlab_bfm_zero_q1_v6_ufo_rr16_1000"
+    logger_backends: ["tensorboard"]
+  max_epochs: 1000
+  max_steps: -1
+  only_eval: false
+  weight_sync_interval: 1
+  val_check_interval: 100
+  save_interval: 500
+  keep_last_n_checkpoints: 2
+  resume_dir: null
+  ckpt_path: null
+
+algorithm:
+  adv_type: gae
+  loss_type: bfm_zero
+  group_size: 1
+  gamma: 0.98
+  collect_steps_per_epoch: 4
+  updates_per_epoch: 64
+  warmup_collect_steps: 32
+  z_resample_steps: 150
+  rollout_expert_z_ratio: 0.5
+  rollout_expert_traj_ratio: 0.5
+  rollout_expert_traj_length: 250
+  seq_length: 8
+  ortho_coef: 100.0
+  q_loss_coef: 0.0
+  grad_penalty_discriminator: 10.0
+  disc_obs_noise_std: 0.02
+  fb_pessimism_penalty: 0.5
+  critic_pessimism_penalty: 0.5
+  aux_critic_pessimism_penalty: 0.5
+  actor_pessimism_penalty: 0.5
+  reg_coeff: 0.05
+  reg_coeff_aux: 0.02
+  scale_reg: true
+  scale_reg_max: 50.0
+  fb_target_tau: 0.01
+  critic_target_tau: 0.01
+  relabel_ratio: 0.8
+  train_goal_ratio: 0.2
+  expert_asm_ratio: 0.5
+  stddev_clip: 0.3
+  clip_grad_norm: 5.0
+  z_buffer_size: 10000
+  use_bf16_amp: true
+  aux_reward_weights:
+    action_rate: 0.1
+    action_smoothness: 0.05
+    action_l2: 0.02
+    dof_pos_limits: 5.0
+    ankle_roll: 1.0
+    feet_slip: 1.0
+    energy: 0.01
+  replay_buffer:
+    capacity_per_rank: 1048576
+    storage_dtype: bfloat16
+
+env:
+  group_name: EnvGroup
+  train:
+    total_num_envs: 4096
+    max_steps_per_rollout_epoch: 4
+  eval:
+    total_num_envs: 64
+    max_steps_per_rollout_epoch: 100
+
+rollout:
+  group_name: RolloutGroup
+  backend: huggingface
+  enable_offload: false
+  pipeline_stage_num: 1
+  model:
+    model_path: ""
+    precision: "32"
+
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  micro_batch_size: 1024
+  global_batch_size: 4096
+  seed: 42
+  enable_offload: false
+  model:
+    model_path: ""
+    model_type: bfm_zero_policy
+    action_dim: 22
+    num_action_chunks: 1
+    z_dim: 256
+    obs_dims:
+      state: 50
+      last_action: 22
+      history_actor: 288
+      privileged_state: 138
+    actor_obs_keys:
+      - state
+      - last_action
+      - history_actor
+    critic_obs_keys:
+      - state
+      - privileged_state
+      - last_action
+      - history_actor
+    backward_obs_keys:
+      - privileged_state
+    discriminator_obs_keys:
+      - privileged_state
+    num_parallel: 2
+    shared_critic: true
+    embed_dim: 256
+    hidden_dim: 1024
+    backward_hidden_dim: 256
+    num_blocks: 6
+    actor_std: 0.05
+    norm_z: true
+    obs_clip: 10.0
+    precision: "32"
+    is_lora: false
+  optim:
+    lr: 3.0e-4
+    lr_forward: 1.0e-4
+    lr_backward: 1.0e-5
+    lr_critic: 3.0e-4
+    lr_aux_critic: 3.0e-4
+    lr_discriminator: 5.0e-6
+    weight_decay: 0.0
+    weight_decay_discriminator: 1.0e-4

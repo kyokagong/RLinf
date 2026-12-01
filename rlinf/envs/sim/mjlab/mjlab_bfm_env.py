@@ -1,0 +1,587 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""GPU-vectorized MJLab environment for Qiyuan Q1 BFM-Zero training and evaluation."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import gymnasium as gym
+import numpy as np
+import torch
+from omegaconf import DictConfig
+
+from rlinf.utils.logging import get_logger
+
+from .motion_lib import Q1MotionLib, quat_mul, quat_rotate_inverse
+from .q1_spec import (
+    Q1_DECIMATION,
+    Q1_DEFAULT_ACTION_SCALE,
+    Q1_DEFAULT_INIT_HEIGHT,
+    Q1_NUM_DOF,
+    Q1_PHYSICS_DT,
+    Q1_TRACKED_BODIES,
+    build_q1_entity_cfg,
+    load_q1_hardware_profile,
+)
+
+logger = get_logger()
+
+
+class MJLabQ1BFMEnv(gym.Env):
+    """GPU-vectorized Qiyuan Q1 MJLab environment with RSI and BFM-Zero obs/aux rewards.
+
+    Exposes dict observations:
+      - ``state``: ``[N, 50]`` proprioception ``[q-q0, dq*scale, gravity_b, ang_vel_b*scale]``
+      - ``last_action``: ``[N, 22]`` previous clipped policy action
+      - ``history_actor``: ``[N, history_len * 72]`` newest-first history of ``[state, last_action]``
+      - ``privileged_state``: ``[N, 138]`` root lin vel, root height, local tracked body pos/vel, state
+    """
+
+    def __init__(
+        self,
+        cfg: DictConfig,
+        rank: int = 0,
+        num_envs: int | None = None,
+        ret_device: str = "cuda:0",
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.rank = int(rank)
+        self.init_params = cfg.get("init_params", {}) or {}
+        self.num_envs = int(
+            num_envs
+            if num_envs is not None
+            else self.init_params.get("num_envs") or cfg.get("total_num_envs", 64)
+        )
+        self._device = torch.device(ret_device)
+        self.seed = int(cfg.get("seed", 42)) + self.rank
+        self._rng = torch.Generator(device=self._device)
+        self._rng.manual_seed(self.seed)
+
+        self.asset_root = str(
+            self.init_params.get(
+                "asset_root", "/data/kk/data/blinkmimic_q1/20261107"
+            )
+        )
+        self.sim_dt = float(self.init_params.get("sim_dt", Q1_PHYSICS_DT))
+        self.decimation = int(self.init_params.get("decimation", Q1_DECIMATION))
+        self.dt = self.sim_dt * self.decimation
+        self.action_scale = float(
+            self.init_params.get("action_scale", Q1_DEFAULT_ACTION_SCALE)
+        )
+        self.action_scale_mode = str(
+            self.init_params.get("action_scale_mode", "joint_range")
+        )
+        self.action_clip = float(self.init_params.get("action_clip", 1.0))
+        self.ang_vel_scale = float(self.init_params.get("ang_vel_scale", 0.25))
+        self.dof_vel_scale = float(self.init_params.get("dof_vel_scale", 0.05))
+        self.history_len = int(self.init_params.get("history_len", 4))
+        self.max_episode_steps = int(cfg.get("max_episode_steps", 500))
+        self.rsi_prob = float(self.init_params.get("rsi_prob", 0.8))
+        self.lie_down_init = bool(self.init_params.get("lie_down_init", False))
+        self.lie_down_init_prob = float(self.init_params.get("lie_down_init_prob", 0.25))
+        self.terminate_on_fall = bool(self.init_params.get("terminate_on_fall", False))
+        self.min_root_height = float(self.init_params.get("min_root_height", 0.20))
+        self.max_tilt_cos = float(self.init_params.get("min_upright_cos", 0.15))
+        self.obs_noise_std = float(self.init_params.get("obs_noise_std", 0.0))
+        self.auto_reset = bool(cfg.get("auto_reset", True))
+
+        self.profile = load_q1_hardware_profile(self.asset_root)
+        self.default_joint_pos = torch.tensor(
+            self.profile.home_pos, dtype=torch.float32, device=self._device
+        )
+        self.effort_limit = torch.tensor(
+            self.profile.effort_limit, dtype=torch.float32, device=self._device
+        )
+
+        # Build MJLab scene + MuJoCo-Warp simulation on self._device
+        from mjlab.scene import Scene, SceneCfg
+        from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
+        from mjlab.terrains import TerrainEntityCfg
+
+        entity_cfg = build_q1_entity_cfg(self.asset_root)
+        scene_cfg = SceneCfg(
+            num_envs=self.num_envs,
+            env_spacing=2.5,
+            terrain=TerrainEntityCfg(terrain_type="plane"),
+            entities={"robot": entity_cfg},
+        )
+        nconmax = int(self.init_params.get("nconmax", 48))
+        njmax = int(self.init_params.get("njmax", 128))
+        sim_cfg = SimulationCfg(
+            nconmax=nconmax,
+            njmax=njmax,
+            mujoco=MujocoCfg(timestep=self.sim_dt, iterations=10, ls_iterations=20),
+        )
+        self.scene = Scene(scene_cfg, device=str(self._device))
+        self.sim = Simulation(
+            num_envs=self.scene.num_envs,
+            cfg=sim_cfg,
+            spec=self.scene.spec,
+            variant_info=self.scene.collect_variant_info(),
+            device=str(self._device),
+        )
+        self.scene.initialize(
+            mj_model=self.sim.mj_model,
+            model=self.sim.model,
+            data=self.sim.data,
+        )
+        if self.scene.sensor_context is not None:
+            self.sim.set_sensor_context(self.scene.sensor_context)
+
+        self.robot = self.scene.entities["robot"]
+        if tuple(self.robot.joint_names) != self.profile.joint_names:
+            raise ValueError(
+                f"MJLab robot joint order {tuple(self.robot.joint_names)} "
+                f"differs from Q1 spec {self.profile.joint_names}."
+            )
+        body_name_to_idx = {name: i for i, name in enumerate(self.robot.body_names)}
+        missing_bodies = [b for b in Q1_TRACKED_BODIES if b not in body_name_to_idx]
+        if missing_bodies:
+            raise ValueError(
+                f"Tracked bodies missing in MJLab robot entity: {missing_bodies}"
+            )
+        self.tracked_body_ids = torch.tensor(
+            [body_name_to_idx[b] for b in Q1_TRACKED_BODIES],
+            dtype=torch.long,
+            device=self._device,
+        )
+        foot_names = ("left_ankle_roll_link", "right_ankle_roll_link")
+        self.foot_body_ids = torch.tensor(
+            [body_name_to_idx[b] for b in foot_names],
+            dtype=torch.long,
+            device=self._device,
+        )
+        joint_name_to_idx = {name: i for i, name in enumerate(self.profile.joint_names)}
+        self.ankle_roll_dof_ids = torch.tensor(
+            [
+                joint_name_to_idx["left_ankle_roll_joint"],
+                joint_name_to_idx["right_ankle_roll_joint"],
+            ],
+            dtype=torch.long,
+            device=self._device,
+        )
+
+        # Extract hard and soft joint position limits from mj_model (MJLab prefixes attached entities with 'robot/').
+        mj_model = self.sim.mj_model
+        mj_joint_names = {mj_model.joint(i).name: i for i in range(mj_model.njnt)}
+        jnt_hard_low = []
+        jnt_hard_high = []
+        jnt_lower = []
+        jnt_upper = []
+        for jname in self.profile.joint_names:
+            jid = mj_joint_names.get(f"robot/{jname}", mj_joint_names.get(jname))
+            if jid is None:
+                raise KeyError(f"Joint {jname!r} not found in MJLab mj_model.")
+            lo, hi = mj_model.jnt_range[jid]
+            jnt_hard_low.append(float(lo))
+            jnt_hard_high.append(float(hi))
+            mid = 0.5 * (lo + hi)
+            half = 0.45 * (hi - lo)
+            jnt_lower.append(mid - half)
+            jnt_upper.append(mid + half)
+        self.hard_dof_pos_low = torch.tensor(
+            jnt_hard_low, dtype=torch.float32, device=self._device
+        )
+        self.hard_dof_pos_high = torch.tensor(
+            jnt_hard_high, dtype=torch.float32, device=self._device
+        )
+        self.soft_dof_pos_low = torch.tensor(
+            jnt_lower, dtype=torch.float32, device=self._device
+        )
+        self.soft_dof_pos_high = torch.tensor(
+            jnt_upper, dtype=torch.float32, device=self._device
+        )
+        if self.action_scale_mode == "joint_range":
+            span = torch.maximum(
+                (self.hard_dof_pos_high - self.default_joint_pos).abs(),
+                (self.default_joint_pos - self.hard_dof_pos_low).abs(),
+            ).clamp(min=0.25, max=3.2)
+            self.action_scale_vec = span
+        elif self.action_scale_mode == "split":
+            lower_scale = float(self.init_params.get("lower_action_scale", 0.5))
+            upper_scale = float(self.init_params.get("upper_action_scale", 0.8))
+            scales = [lower_scale] * 12 + [upper_scale] * (Q1_NUM_DOF - 12)
+            self.action_scale_vec = torch.tensor(
+                scales, dtype=torch.float32, device=self._device
+            )
+        else:
+            self.action_scale_vec = torch.full(
+                (Q1_NUM_DOF,), self.action_scale, dtype=torch.float32, device=self._device
+            )
+
+        # Motion library for RSI and expert trajectory construction
+        cat_weights = self.init_params.get("category_weights", None)
+        self.motion_lib = Q1MotionLib(
+            asset_root=self.asset_root,
+            device=self._device,
+            target_fps=1.0 / self.dt,
+            include_groups=self.init_params.get(
+                "motion_groups", ("lafan1", "official", "standing")
+            ),
+            include_prefixes=self.init_params.get("motion_prefixes", None),
+            exclude_prefixes=self.init_params.get("exclude_prefixes", ("fallAndGetUp",)),
+            max_clips_per_group=self.init_params.get("max_clips_per_group", None),
+            max_total_clips=self.init_params.get("max_total_clips", None),
+            cache_dir=self.init_params.get("motion_cache_dir", None),
+            default_joint_pos=self.profile.home_pos,
+            category_weights=dict(cat_weights) if cat_weights is not None else None,
+            slice_getup_clips=bool(self.init_params.get("slice_getup_clips", False)),
+        )
+
+        self.state_dim = Q1_NUM_DOF * 2 + 6  # 50
+        self.action_dim = Q1_NUM_DOF  # 22
+        self.step_obs_dim = self.state_dim + self.action_dim  # 72
+        self.history_dim = self.history_len * self.step_obs_dim
+        self.privileged_dim = 3 + 1 + len(Q1_TRACKED_BODIES) * 6 + self.state_dim  # 138
+
+        self.single_observation_space = gym.spaces.Dict(
+            {
+                "state": gym.spaces.Box(-np.inf, np.inf, (self.state_dim,), np.float32),
+                "last_action": gym.spaces.Box(
+                    -np.inf, np.inf, (self.action_dim,), np.float32
+                ),
+                "history_actor": gym.spaces.Box(
+                    -np.inf, np.inf, (self.history_dim,), np.float32
+                ),
+                "privileged_state": gym.spaces.Box(
+                    -np.inf, np.inf, (self.privileged_dim,), np.float32
+                ),
+            }
+        )
+        self.single_action_space = gym.spaces.Box(
+            -self.action_clip, self.action_clip, (self.action_dim,), np.float32
+        )
+        self.observation_space = self.single_observation_space
+        self.action_space = self.single_action_space
+
+        # Runtime state buffers
+        self.episode_length_buf = torch.zeros(
+            self.num_envs, dtype=torch.long, device=self._device
+        )
+        self.last_action = torch.zeros(
+            (self.num_envs, self.action_dim), dtype=torch.float32, device=self._device
+        )
+        self.prev_action = torch.zeros_like(self.last_action)
+        self.prev2_action = torch.zeros_like(self.last_action)
+        self.prev_dof_vel = torch.zeros_like(self.last_action)
+        self.history_buf = torch.zeros(
+            (self.num_envs, self.history_len, self.step_obs_dim),
+            dtype=torch.float32,
+            device=self._device,
+        )
+        self._is_rsi_episode = torch.zeros(
+            self.num_envs, dtype=torch.bool, device=self._device
+        )
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    def _compute_observations(self, add_noise: bool = True) -> dict[str, torch.Tensor]:
+        data = self.robot.data
+        q = data.joint_pos
+        dq = data.joint_vel
+        root_pos = data.root_link_pos_w
+        root_quat = data.root_link_quat_w
+        root_lin_vel_b = data.root_link_lin_vel_b
+        root_ang_vel_b = data.root_link_ang_vel_b
+        proj_grav = data.projected_gravity_b
+
+        q_rel = q - self.default_joint_pos
+        dq_scaled = dq * self.dof_vel_scale
+        ang_vel_scaled = root_ang_vel_b * self.ang_vel_scale
+        clean_state = torch.cat([q_rel, dq_scaled, proj_grav, ang_vel_scaled], dim=-1)
+
+        if add_noise and self.obs_noise_std > 0.0:
+            noise = torch.randn(
+                clean_state.shape, device=self._device, generator=self._rng
+            ) * self.obs_noise_std
+            actor_state = clean_state + noise
+        else:
+            actor_state = clean_state
+
+        body_pos_w = data.body_link_pos_w[:, self.tracked_body_ids, :]
+        body_vel_w = data.body_link_lin_vel_w[:, self.tracked_body_ids, :]
+        rel_body_pos_w = body_pos_w - root_pos[:, None, :]
+        q_exp = root_quat[:, None, :].expand(-1, len(Q1_TRACKED_BODIES), -1)
+        local_body_pos = quat_rotate_inverse(q_exp, rel_body_pos_w).reshape(
+            self.num_envs, -1
+        )
+        local_body_vel = quat_rotate_inverse(q_exp, body_vel_w).reshape(
+            self.num_envs, -1
+        )
+        root_height = root_pos[:, 2:3]
+
+        privileged_state = torch.cat(
+            [root_lin_vel_b, root_height, local_body_pos, local_body_vel, clean_state],
+            dim=-1,
+        )
+        return {
+            "state": actor_state,
+            "last_action": self.last_action.clone(),
+            "history_actor": self.history_buf.reshape(self.num_envs, -1).clone(),
+            "privileged_state": privileged_state,
+        }
+
+    def _push_history(self, state: torch.Tensor, last_action: torch.Tensor) -> None:
+        if self.history_len <= 0:
+            return
+        if self.history_len > 1:
+            self.history_buf[:, 1:, :] = self.history_buf[:, :-1, :].clone()
+        self.history_buf[:, 0, : self.state_dim] = state
+        self.history_buf[:, 0, self.state_dim :] = last_action
+
+    def reset_envs(
+        self,
+        env_ids: torch.Tensor,
+        rsi_prob: float | None = None,
+        fixed_motion_ids: torch.Tensor | None = None,
+        fixed_frame_offsets: torch.Tensor | None = None,
+    ) -> None:
+        """Reset a subset of environments with optional RSI or explicit reference frames."""
+        n = int(env_ids.numel())
+        if n == 0:
+            return
+        self.scene.reset(env_ids)
+
+        origins = self.scene.env_origins[env_ids]
+        root_pos = origins.clone()
+        root_pos[:, 2] += Q1_DEFAULT_INIT_HEIGHT
+        root_quat = torch.zeros((n, 4), dtype=torch.float32, device=self._device)
+        root_quat[:, 0] = 1.0
+        root_lin_vel = torch.zeros((n, 3), dtype=torch.float32, device=self._device)
+        root_ang_vel = torch.zeros((n, 3), dtype=torch.float32, device=self._device)
+        dof_pos = self.default_joint_pos.unsqueeze(0).expand(n, -1).clone()
+        dof_vel = torch.zeros((n, self.action_dim), dtype=torch.float32, device=self._device)
+
+        if fixed_motion_ids is not None and fixed_frame_offsets is not None:
+            ref = self.motion_lib.get_frame_batch(fixed_motion_ids, fixed_frame_offsets)
+            root_pos = ref.root_pos.clone()
+            root_pos[:, :2] += origins[:, :2]
+            root_quat = ref.root_quat_wxyz.clone()
+            root_lin_vel = ref.root_lin_vel_w.clone()
+            root_ang_vel = ref.root_ang_vel_w.clone()
+            dof_pos = ref.dof_pos.clone()
+            dof_vel = ref.dof_vel.clone()
+            self._is_rsi_episode[env_ids] = True
+        else:
+            p_rsi = self.rsi_prob if rsi_prob is None else float(rsi_prob)
+            use_rsi = torch.rand((n,), device=self._device, generator=self._rng) < p_rsi
+            self._is_rsi_episode[env_ids] = use_rsi
+            if use_rsi.any():
+                rsi_idx = torch.nonzero(use_rsi, as_tuple=False).squeeze(-1)
+                m_ids, f_ids = self.motion_lib.sample_frames(
+                    int(rsi_idx.numel()), generator=self._rng
+                )
+                ref = self.motion_lib.get_frame_batch(m_ids, f_ids)
+                root_pos[rsi_idx] = ref.root_pos
+                root_pos[rsi_idx, :2] += origins[rsi_idx, :2]
+                root_quat[rsi_idx] = ref.root_quat_wxyz
+                root_lin_vel[rsi_idx] = ref.root_lin_vel_w
+                root_ang_vel[rsi_idx] = ref.root_ang_vel_w
+                dof_pos[rsi_idx] = ref.dof_pos
+                dof_vel[rsi_idx] = ref.dof_vel
+            if self.lie_down_init and self.lie_down_init_prob > 0.0:
+                lie_mask = (
+                    torch.rand((n,), device=self._device, generator=self._rng)
+                    < self.lie_down_init_prob
+                )
+                if lie_mask.any():
+                    lie_idx = torch.nonzero(lie_mask, as_tuple=False).squeeze(-1)
+                    # UFO-style +/-90 deg roll onto floor so policy practices get-up from lying poses.
+                    signs = torch.where(
+                        torch.rand((int(lie_idx.numel()),), device=self._device, generator=self._rng)
+                        < 0.5,
+                        torch.ones(int(lie_idx.numel()), device=self._device),
+                        -torch.ones(int(lie_idx.numel()), device=self._device),
+                    )
+                    half_ang = signs * (0.25 * float(np.pi))
+                    rot_q = torch.zeros(
+                        (int(lie_idx.numel()), 4), dtype=torch.float32, device=self._device
+                    )
+                    rot_q[:, 0] = torch.cos(half_ang)
+                    rot_q[:, 1] = torch.sin(half_ang)
+                    root_quat[lie_idx] = quat_mul(rot_q, root_quat[lie_idx])
+                    root_pos[lie_idx, 2] = 0.22
+                    root_lin_vel[lie_idx] = 0.0
+                    root_ang_vel[lie_idx] = 0.0
+
+        root_state = torch.cat([root_pos, root_quat, root_lin_vel, root_ang_vel], dim=-1)
+        self.robot.write_root_state_to_sim(root_state, env_ids=env_ids)
+        self.robot.write_joint_state_to_sim(dof_pos, dof_vel, env_ids=env_ids)
+        self.sim.forward()
+        self.scene.update(dt=0.0)
+
+        self.episode_length_buf[env_ids] = 0
+        self.last_action[env_ids] = 0.0
+        self.prev_action[env_ids] = 0.0
+        self.prev2_action[env_ids] = 0.0
+        self.prev_dof_vel[env_ids] = dof_vel
+        self.history_buf[env_ids] = 0.0
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        if seed is not None:
+            self._rng.manual_seed(int(seed))
+        opts = options or {}
+        all_ids = torch.arange(self.num_envs, dtype=torch.long, device=self._device)
+        self.reset_envs(
+            all_ids,
+            rsi_prob=opts.get("rsi_prob"),
+            fixed_motion_ids=opts.get("motion_ids"),
+            fixed_frame_offsets=opts.get("frame_offsets"),
+        )
+        obs = self._compute_observations(add_noise=not opts.get("eval_mode", False))
+        return obs, {}
+
+    def _compute_aux_rewards(
+        self, clipped_action: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        data = self.robot.data
+        q = data.joint_pos
+        dq = data.joint_vel
+        torques = data.actuator_force
+
+        action_rate = -torch.sum((clipped_action - self.prev_action).square(), dim=-1)
+        action_smoothness = -torch.sum(
+            (clipped_action - 2.0 * self.prev_action + self.prev2_action).square(),
+            dim=-1,
+        )
+        action_l2 = -torch.sum(clipped_action.square(), dim=-1)
+        dof_acc = -torch.sum(((dq - self.prev_dof_vel) / self.dt).square(), dim=-1) * 1e-6
+        low_excess = (self.soft_dof_pos_low - q).clamp_min(0.0)
+        high_excess = (q - self.soft_dof_pos_high).clamp_min(0.0)
+        dof_pos_limits = -torch.sum(low_excess + high_excess, dim=-1)
+        torque_norm = (torques / self.effort_limit.clamp_min(1.0)).square().sum(dim=-1)
+        energy = -torch.sum(torch.abs(torques * dq), dim=-1) * 1e-3
+        # Foot stability penalties (UFO-aligned: penalize ankle roll & ground slippage without hindering getup)
+        ankle_roll = -torch.sum(q[:, self.ankle_roll_dof_ids].square(), dim=-1)
+        foot_pos_w = data.body_link_pos_w[:, self.foot_body_ids, :]
+        foot_vel_w = data.body_link_lin_vel_w[:, self.foot_body_ids, :]
+        foot_in_contact = (foot_pos_w[..., 2] < 0.08).float()
+        feet_slip = -torch.sum(
+            torch.linalg.norm(foot_vel_w[..., :2], dim=-1) * foot_in_contact,
+            dim=-1,
+        )
+        # Upright bonus: projected_gravity_b[:, 2] == -1 when upright
+        upright = (-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0)
+        return {
+            "action_rate": action_rate,
+            "action_smoothness": action_smoothness,
+            "action_l2": action_l2,
+            "dof_acc": dof_acc,
+            "dof_pos_limits": dof_pos_limits,
+            "torque_l2": -torque_norm,
+            "energy": energy,
+            "ankle_roll": ankle_roll,
+            "feet_slip": feet_slip,
+            "upright": upright,
+        }
+
+    def step(
+        self, actions: torch.Tensor
+    ) -> tuple[
+        dict[str, torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        dict[str, Any],
+    ]:
+        if not isinstance(actions, torch.Tensor):
+            actions = torch.as_tensor(actions, dtype=torch.float32, device=self._device)
+        else:
+            actions = actions.to(device=self._device, dtype=torch.float32)
+
+        # Record pre-step state into history before advancing simulation
+        pre_obs = self._compute_observations(add_noise=True)
+        self._push_history(pre_obs["state"], self.last_action)
+        self.prev_dof_vel.copy_(self.robot.data.joint_vel)
+
+        clipped = torch.clamp(actions, -self.action_clip, self.action_clip)
+        self.prev2_action.copy_(self.prev_action)
+        self.prev_action.copy_(self.last_action)
+        self.last_action.copy_(clipped)
+
+        q_target = torch.clamp(
+            self.default_joint_pos + clipped * self.action_scale_vec,
+            self.hard_dof_pos_low,
+            self.hard_dof_pos_high,
+        )
+        self.robot.set_joint_position_target(q_target)
+        for _ in range(self.decimation):
+            self.scene.write_data_to_sim()
+            self.sim.step()
+            self.scene.update(dt=self.sim_dt)
+
+        self.episode_length_buf += 1
+
+        next_obs = self._compute_observations(add_noise=True)
+        aux_rewards = self._compute_aux_rewards(clipped)
+
+        data = self.robot.data
+        root_z = data.root_link_pos_w[:, 2]
+        upright_cos = -data.projected_gravity_b[:, 2]
+        non_finite = (
+            ~torch.isfinite(data.joint_pos).all(dim=-1)
+            | ~torch.isfinite(data.joint_vel).all(dim=-1)
+            | ~torch.isfinite(data.root_link_pos_w).all(dim=-1)
+        )
+        if self.terminate_on_fall:
+            fell = (root_z < self.min_root_height) | (upright_cos < self.max_tilt_cos)
+            terminated = non_finite | fell
+        else:
+            # Keep fall -> ground -> stand-up trajectories alive; only abort on NaN/Inf.
+            terminated = non_finite
+        truncated = (self.episode_length_buf >= self.max_episode_steps) & ~terminated
+
+        # Zero out non-finite observations before returning
+        if non_finite.any():
+            for key, tensor in next_obs.items():
+                next_obs[key] = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+            for key, tensor in aux_rewards.items():
+                aux_rewards[key] = torch.nan_to_num(
+                    tensor, nan=0.0, posinf=0.0, neginf=0.0
+                )
+
+        # Keep true terminal next_obs for replay before auto-resetting done envs
+        terminal_obs = {k: v.clone() for k, v in next_obs.items()}
+        done = terminated | truncated
+        finite_mask = ~non_finite
+        safe_root_z = root_z[finite_mask]
+        safe_upright = upright_cos[finite_mask]
+        info: dict[str, Any] = {
+            "aux_rewards": aux_rewards,
+            "terminal_obs": terminal_obs,
+            "episode_length": self.episode_length_buf.clone(),
+            "root_height_mean": safe_root_z.mean() if safe_root_z.numel() > 0 else torch.tensor(0.0, device=self._device),
+            "upright_mean": safe_upright.mean() if safe_upright.numel() > 0 else torch.tensor(0.0, device=self._device),
+        }
+
+        if self.auto_reset and done.any():
+            done_ids = torch.nonzero(done, as_tuple=False).squeeze(-1)
+            self.reset_envs(done_ids)
+            next_obs = self._compute_observations(add_noise=True)
+
+        reward = aux_rewards["upright"]
+        return next_obs, reward, terminated, truncated, info
+
+    def close(self) -> None:
+        return None

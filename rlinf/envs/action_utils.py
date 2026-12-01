@@ -433,6 +433,12 @@ def prepare_actions(
             raw_chunk_actions=raw_chunk_actions,
             model_type=model_type,
         )
+    elif env_type == SupportedEnvType.MJLAB:
+        chunk_actions = (
+            torch.from_numpy(raw_chunk_actions)
+            if isinstance(raw_chunk_actions, np.ndarray)
+            else raw_chunk_actions
+        )
     else:
         chunk_actions = raw_chunk_actions
 

@@ -1,0 +1,57 @@
+env_type: mjlab
+total_num_envs: 4096
+auto_reset: true
+ignore_terminations: false
+use_rel_reward: false
+seed: 42
+group_size: 1
+reward_coef: 1.0
+use_fixed_reset_state_ids: false
+rollout_epoch: 1
+max_episode_steps: 500
+max_steps_per_rollout_epoch: 4
+video_cfg:
+  save_video: false
+  info_on_video: false
+  fps: 50
+  video_base_dir: ../results/video
+
+init_params:
+  id: Q1-BFMZero-v1
+  num_envs: null
+  asset_root: /data/kk/data/q1_bfm_clean_v3
+  sim_dt: 0.002
+  decimation: 10
+  action_scale: 0.8
+  action_scale_mode: split
+  lower_action_scale: 0.8
+  upper_action_scale: 0.8
+  action_clip: 1.0
+  ang_vel_scale: 0.25
+  dof_vel_scale: 0.05
+  history_len: 4
+  rsi_prob: 0.8
+  lie_down_init: true
+  lie_down_init_prob: 0.25
+  terminate_on_fall: false
+  min_root_height: 0.20
+  min_upright_cos: 0.15
+  obs_noise_std: 0.01
+  nconmax: 96
+  njmax: 512
+  motion_groups:
+    - amass
+    - official
+    - lafan1
+    - standing
+  motion_prefixes: null
+  exclude_prefixes: null
+  max_clips_per_group: null
+  max_total_clips: null
+  slice_getup_clips: false
+  motion_cache_dir: /tmp/q1_motion_cache
+  category_weights:
+    walk_vel: 0.45
+    getup: 0.25
+    dance: 0.22
+    standing: 0.08

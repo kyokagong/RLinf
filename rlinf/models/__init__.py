@@ -104,6 +104,11 @@ def _register_builtin_models():
 
         return get_model(cfg, torch_dtype)
 
+    def _build_bfm_zero_policy(cfg: DictConfig, torch_dtype):
+        from rlinf.models.embodiment.bfm_zero import get_model
+
+        return get_model(cfg, torch_dtype)
+
     def _build_gr00t(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.gr00t import get_model
 
@@ -246,6 +251,12 @@ def _register_builtin_models():
     register_model(
         SupportedModel.RLT_TD3_MLP_POLICY.value,
         _build_rlt_td3_mlp_policy,
+        category="embodied",
+        force=True,
+    )
+    register_model(
+        SupportedModel.BFM_ZERO_POLICY.value,
+        _build_bfm_zero_policy,
         category="embodied",
         force=True,
     )

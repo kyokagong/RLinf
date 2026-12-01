@@ -20,12 +20,8 @@ from omegaconf import open_dict
 from omegaconf.omegaconf import OmegaConf
 
 from rlinf.config import validate_cfg
-from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import HybridComponentPlacement
-from rlinf.workers.env.env_worker import EnvWorker
-from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
-from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 mp.set_start_method("spawn", force=True)
 
@@ -47,6 +43,23 @@ def main(cfg) -> None:
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")
     use_training_pipeline = bool(cfg.runner.get("use_training_pipeline", False))
+
+    if cfg.algorithm.loss_type == "bfm_zero":
+        from rlinf.runners.bfm_zero_runner import BFMZeroRunner
+        from rlinf.workers.actor.bfm_zero_worker import BFMZeroWorker
+
+        actor_group = BFMZeroWorker.create_group(cfg).launch(
+            cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
+        )
+        runner = BFMZeroRunner(cfg=cfg, actor=actor_group)
+        runner.init_workers()
+        runner.run()
+        return
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+    from rlinf.workers.env.env_worker import EnvWorker
+    from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
     if cfg.algorithm.loss_type == "embodied_sac":
         if use_training_pipeline:
