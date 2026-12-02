@@ -15,12 +15,36 @@
 """Native RLinf implementation of BFM-Zero (FB-CPR-Aux) policy and buffers."""
 
 from .bfm_zero_policy import BFMZeroPolicy, get_model
-from .buffers import BFMReplayBuffer, ExpertTrajectoryBuffer, ZBuffer
+from .buffers import (
+    BFMReplayBuffer,
+    BFMReplayBuffer2D,
+    ExpertTrajectoryBuffer,
+    ZBuffer,
+)
+from .ipc import (
+    FlatDictBuffer,
+    FlatTensorPacker,
+    act_packet_schema,
+    eval_obs_packet_schema,
+    obs_packet_schema,
+    sync_param_names,
+    transition_packet_schema,
+    use_direct_weight_sync,
+)
 
 __all__ = [
     "BFMReplayBuffer",
+    "BFMReplayBuffer2D",
     "BFMZeroPolicy",
     "ExpertTrajectoryBuffer",
+    "FlatDictBuffer",
+    "FlatTensorPacker",
     "ZBuffer",
+    "act_packet_schema",
+    "eval_obs_packet_schema",
     "get_model",
+    "obs_packet_schema",
+    "sync_param_names",
+    "transition_packet_schema",
+    "use_direct_weight_sync",
 ]

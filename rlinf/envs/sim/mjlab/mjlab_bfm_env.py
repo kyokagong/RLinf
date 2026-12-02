@@ -26,6 +26,7 @@ from omegaconf import DictConfig
 from rlinf.utils.logging import get_logger
 
 from .motion_lib import Q1MotionLib, quat_mul, quat_rotate_inverse
+from .reset_sampler import BaseResetSampler, build_reset_sampler
 from .q1_spec import (
     Q1_DECIMATION,
     Q1_DEFAULT_ACTION_SCALE,
@@ -218,6 +219,30 @@ class MJLabQ1BFMEnv(gym.Env):
             self.action_scale_vec = torch.tensor(
                 scales, dtype=torch.float32, device=self._device
             )
+        elif self.action_scale_mode == "per_joint_q1":
+            # Relax hip_pitch & knee flexion for floor get-up while keeping ankles/hips/arms smooth.
+            hip_knee_scale = float(
+                self.init_params.get("hip_pitch_knee_action_scale", 1.4)
+            )
+            lower_scale = float(self.init_params.get("lower_action_scale", 0.7))
+            upper_scale = float(self.init_params.get("upper_action_scale", 0.8))
+            hip_knee_names = {
+                "left_hip_pitch_joint",
+                "right_hip_pitch_joint",
+                "left_knee_joint",
+                "right_knee_joint",
+            }
+            scales = []
+            for idx, jname in enumerate(self.profile.joint_names):
+                if jname in hip_knee_names:
+                    scales.append(hip_knee_scale)
+                elif idx < 12:
+                    scales.append(lower_scale)
+                else:
+                    scales.append(upper_scale)
+            self.action_scale_vec = torch.tensor(
+                scales, dtype=torch.float32, device=self._device
+            )
         else:
             self.action_scale_vec = torch.full(
                 (Q1_NUM_DOF,), self.action_scale, dtype=torch.float32, device=self._device
@@ -240,6 +265,10 @@ class MJLabQ1BFMEnv(gym.Env):
             default_joint_pos=self.profile.home_pos,
             category_weights=dict(cat_weights) if cat_weights is not None else None,
             slice_getup_clips=bool(self.init_params.get("slice_getup_clips", False)),
+        )
+        self.reset_sampler: BaseResetSampler = build_reset_sampler(
+            self.init_params.get("reset_sampler"),
+            self.motion_lib,
         )
 
         self.state_dim = Q1_NUM_DOF * 2 + 6  # 50
@@ -290,6 +319,17 @@ class MJLabQ1BFMEnv(gym.Env):
     @property
     def device(self) -> torch.device:
         return self._device
+
+    def set_reset_sampler(self, sampler: BaseResetSampler) -> None:
+        """Install an active reset sampler (e.g. distributed ReturnPrioritizedResetSampler)."""
+        self.reset_sampler = sampler
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"reset_sampler": self.reset_sampler.state_dict()}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if "reset_sampler" in state:
+            self.reset_sampler.load_state_dict(state["reset_sampler"])
 
     def _compute_observations(self, add_noise: bool = True) -> dict[str, torch.Tensor]:
         data = self.robot.data
@@ -384,7 +424,7 @@ class MJLabQ1BFMEnv(gym.Env):
             self._is_rsi_episode[env_ids] = use_rsi
             if use_rsi.any():
                 rsi_idx = torch.nonzero(use_rsi, as_tuple=False).squeeze(-1)
-                m_ids, f_ids = self.motion_lib.sample_frames(
+                m_ids, f_ids = self.reset_sampler.sample(
                     int(rsi_idx.numel()), generator=self._rng
                 )
                 ref = self.motion_lib.get_frame_batch(m_ids, f_ids)
@@ -530,6 +570,9 @@ class MJLabQ1BFMEnv(gym.Env):
             self.scene.write_data_to_sim()
             self.sim.step()
             self.scene.update(dt=self.sim_dt)
+        # Recompute forward kinematics after the last substep so body poses/velocities are synchronized.
+        self.sim.forward()
+        self.scene.update(dt=0.0)
 
         self.episode_length_buf += 1
 

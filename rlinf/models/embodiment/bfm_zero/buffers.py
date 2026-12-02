@@ -412,3 +412,341 @@ class BFMReplayBuffer:
             )
         self.size = size
         self.cursor = int(payload["cursor"]) % self.capacity
+
+
+class BFMReplayBuffer2D:
+    """Memory-efficient 2D ``[T, N]`` ring buffer storing ``obs`` once (no duplicate ``next_obs``).
+
+    Designed for long-horizon (e.g. 100 s = 5000 steps x 1024 envs = 5.12M transitions/rank)
+    storage in host CPU RAM (BF16) while returning FP32 batches directly on ``target_device``.
+    Automatically detects episode / trajectory resets between consecutive steps so sampled
+    ``(obs_t, obs_{t+1})`` pairs never cross reset boundaries.
+    """
+
+    def __init__(
+        self,
+        num_steps: int,
+        num_envs: int,
+        obs_dims: Mapping[str, int],
+        action_dim: int,
+        z_dim: int,
+        aux_reward_names: Sequence[str],
+        device: str | torch.device = "cpu",
+        storage_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        self.num_steps = max(2, int(num_steps))
+        self.num_envs = int(num_envs)
+        self.capacity = self.num_steps * self.num_envs
+        self.obs_dims = {k: int(v) for k, v in obs_dims.items()}
+        self.action_dim = int(action_dim)
+        self.z_dim = int(z_dim)
+        self.aux_reward_names = tuple(aux_reward_names)
+        self.device = torch.device(device)
+        self.storage_dtype = storage_dtype
+
+        self.obs = {
+            k: torch.empty(
+                (self.num_steps, self.num_envs, dim),
+                dtype=storage_dtype,
+                device=self.device,
+            )
+            for k, dim in self.obs_dims.items()
+        }
+        self.actions = torch.empty(
+            (self.num_steps, self.num_envs, self.action_dim),
+            dtype=storage_dtype,
+            device=self.device,
+        )
+        self.zs = torch.empty(
+            (self.num_steps, self.num_envs, self.z_dim),
+            dtype=storage_dtype,
+            device=self.device,
+        )
+        self.terminated = torch.empty(
+            (self.num_steps, self.num_envs, 1),
+            dtype=torch.bool,
+            device=self.device,
+        )
+        self.valid_next = torch.zeros(
+            (self.num_steps, self.num_envs),
+            dtype=torch.bool,
+            device=self.device,
+        )
+        self.aux_rewards = {
+            name: torch.empty(
+                (self.num_steps, self.num_envs, 1),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            for name in self.aux_reward_names
+        }
+        self._prev_next_state: torch.Tensor | None = None
+        self.cursor = 0
+        self.filled_steps = 0
+
+    def __len__(self) -> int:
+        # At least 2 consecutive steps are required to form (obs_t, obs_{t+1}).
+        return max(0, self.filled_steps - 1) * self.num_envs
+
+    def _sanitize(self, x: torch.Tensor, clamp_abs: float | None = 1e4) -> torch.Tensor:
+        out = torch.nan_to_num(
+            x.detach().to(self.device, torch.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
+        if clamp_abs is not None:
+            out = torch.clamp(out, -clamp_abs, clamp_abs)
+        return out.to(self.storage_dtype)
+
+    @torch.no_grad()
+    def add_batch(
+        self,
+        obs: Mapping[str, torch.Tensor],
+        action: torch.Tensor,
+        next_obs: Mapping[str, torch.Tensor],
+        terminated: torch.Tensor,
+        z: torch.Tensor,
+        aux_rewards: Mapping[str, torch.Tensor],
+    ) -> None:
+        n = int(action.shape[0])
+        if n != self.num_envs:
+            raise ValueError(
+                f"BFMReplayBuffer2D expects batch size == num_envs ({self.num_envs}), got {n}."
+            )
+        t = self.cursor
+        obs_state_clean = torch.nan_to_num(
+            obs["state"].detach().to(self.device, torch.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).clamp(-1e4, 1e4)
+        next_state_clean = torch.nan_to_num(
+            next_obs["state"].detach().to(self.device, torch.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).clamp(-1e4, 1e4)
+
+        if self._prev_next_state is not None and self.filled_steps > 0:
+            prev_t = (t - 1) % self.num_steps
+            same_ep = (obs_state_clean - self._prev_next_state).abs().max(dim=-1).values < 1e-2
+            self.valid_next[prev_t].copy_(same_ep)
+
+        for k in self.obs_dims:
+            self.obs[k][t].copy_(self._sanitize(obs[k]))
+        self.actions[t].copy_(self._sanitize(action, clamp_abs=10.0))
+        self.zs[t].copy_(self._sanitize(z, clamp_abs=1e3))
+        self.terminated[t].copy_(
+            terminated.detach().reshape(self.num_envs, 1).to(self.device, torch.bool)
+        )
+        for name in self.aux_reward_names:
+            self.aux_rewards[name][t].copy_(
+                torch.nan_to_num(
+                    aux_rewards[name].detach().reshape(self.num_envs, 1).to(
+                        self.device, torch.float32
+                    ),
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
+                ).clamp(-1e4, 1e4)
+            )
+        # Newly written slot t has no (t+1) successor yet; slot (t+1) is about to be overwritten next.
+        self.valid_next[t].fill_(False)
+        if self.filled_steps == self.num_steps:
+            # Overwriting slot t also invalidates slot (t-1) if it wrapped? No, prev_t already updated above.
+            # Slot t itself is no longer the successor of anything once cursor moves to (t+1).
+            pass
+        self._prev_next_state = next_state_clean
+        self.cursor = (t + 1) % self.num_steps
+        self.filled_steps = min(self.num_steps, self.filled_steps + 1)
+
+    @torch.no_grad()
+    def sample(
+        self,
+        batch_size: int,
+        target_device: str | torch.device | None = None,
+        generator: torch.Generator | None = None,
+    ) -> dict:
+        if self.filled_steps < 2:
+            raise RuntimeError("BFMReplayBuffer2D requires at least 2 collected steps before sampling.")
+        dev = self.device if target_device is None else torch.device(target_device)
+        max_t = self.filled_steps - 1 if self.filled_steps < self.num_steps else self.num_steps
+        t_idx = torch.randint(0, max_t, (batch_size,), device=self.device, generator=generator)
+        e_idx = torch.randint(0, self.num_envs, (batch_size,), device=self.device, generator=generator)
+
+        # Reject boundary/reset slots where valid_next[t, e] is False (typically <1% of slots).
+        for _ in range(8):
+            invalid = ~self.valid_next[t_idx, e_idx]
+            n_bad = int(invalid.sum().item())
+            if n_bad == 0:
+                break
+            t_idx[invalid] = torch.randint(
+                0, max_t, (n_bad,), device=self.device, generator=generator
+            )
+            e_idx[invalid] = torch.randint(
+                0, self.num_envs, (n_bad,), device=self.device, generator=generator
+            )
+        next_t_idx = (t_idx + 1) % self.num_steps
+        non_blocking = self.device.type == "cpu" and dev.type == "cuda"
+        return {
+            "observation": {
+                k: v[t_idx, e_idx].to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
+                for k, v in self.obs.items()
+            },
+            "next_observation": {
+                k: v[next_t_idx, e_idx].to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
+                for k, v in self.obs.items()
+            },
+            "action": self.actions[t_idx, e_idx].to(
+                device=dev, dtype=torch.float32, non_blocking=non_blocking
+            ),
+            "z": self.zs[t_idx, e_idx].to(
+                device=dev, dtype=torch.float32, non_blocking=non_blocking
+            ),
+            "terminated": self.terminated[t_idx, e_idx].to(
+                device=dev, dtype=torch.bool, non_blocking=non_blocking
+            ),
+            "aux_rewards": {
+                name: v[t_idx, e_idx].to(
+                    device=dev, dtype=torch.float32, non_blocking=non_blocking
+                )
+                for name, v in self.aux_rewards.items()
+            },
+        }
+
+    @torch.no_grad()
+    def save_eval_sample(self, path: str | Path, max_samples: int = 65536) -> None:
+        """Save a compact privileged_state sample (~18 MB) for zero-shot reward inference."""
+        if self.filled_steps < 2:
+            return
+        n_avail = len(self)
+        n_save = min(int(max_samples), n_avail)
+        batch = self.sample(n_save, target_device="cpu")
+        payload = {
+            "format": "eval_sample_v1",
+            "size": n_save,
+            "next_obs": {
+                "privileged_state": batch["next_observation"]["privileged_state"].to(
+                    self.storage_dtype
+                )
+            },
+        }
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        torch.save(payload, tmp)
+        tmp.replace(path)
+
+    def save(self, path: str | Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "format": "2d_v1",
+            "num_steps": self.num_steps,
+            "num_envs": self.num_envs,
+            "cursor": self.cursor,
+            "filled_steps": self.filled_steps,
+            "obs": {k: v[: self.filled_steps].cpu() for k, v in self.obs.items()},
+            "actions": self.actions[: self.filled_steps].cpu(),
+            "zs": self.zs[: self.filled_steps].cpu(),
+            "terminated": self.terminated[: self.filled_steps].cpu(),
+            "valid_next": self.valid_next[: self.filled_steps].cpu(),
+            "aux_rewards": {
+                k: v[: self.filled_steps].cpu() for k, v in self.aux_rewards.items()
+            },
+        }
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        torch.save(payload, tmp)
+        tmp.replace(path)
+
+    def load(self, path: str | Path) -> None:
+        payload = torch.load(Path(path), map_location="cpu", weights_only=False)
+        fmt = payload.get("format", "1d_legacy")
+        if fmt == "eval_sample_v1":
+            # Slim reward-eval snapshot; caller will refill via warmup collection.
+            return
+        if fmt == "2d_v1" and int(payload["num_envs"]) == self.num_envs:
+            steps = min(int(payload["filled_steps"]), self.num_steps)
+            for k in self.obs_dims:
+                self.obs[k][:steps].copy_(self._sanitize(payload["obs"][k][:steps]))
+            self.actions[:steps].copy_(
+                self._sanitize(payload["actions"][:steps], clamp_abs=10.0)
+            )
+            self.zs[:steps].copy_(self._sanitize(payload["zs"][:steps], clamp_abs=1e3))
+            self.terminated[:steps].copy_(
+                payload["terminated"][:steps].to(self.device, torch.bool)
+            )
+            self.valid_next[:steps].copy_(
+                payload["valid_next"][:steps].to(self.device, torch.bool)
+            )
+            for name in self.aux_reward_names:
+                if name in payload["aux_rewards"]:
+                    self.aux_rewards[name][:steps].copy_(
+                        torch.nan_to_num(
+                            payload["aux_rewards"][name][:steps].to(
+                                self.device, torch.float32
+                            ),
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        ).clamp(-1e4, 1e4)
+                    )
+            self.filled_steps = steps
+            self.cursor = int(payload["cursor"]) % self.num_steps
+            self._prev_next_state = None
+            return
+        # Legacy 1D checkpoint: reshape consecutive [T * N] blocks if divisible by num_envs.
+        size = int(payload.get("size", 0))
+        steps = min(size // self.num_envs, self.num_steps)
+        if steps < 2:
+            return
+        n_use = steps * self.num_envs
+        for k in self.obs_dims:
+            self.obs[k][:steps].copy_(
+                self._sanitize(payload["obs"][k][:n_use]).view(steps, self.num_envs, -1)
+            )
+        self.actions[:steps].copy_(
+            self._sanitize(payload["actions"][:n_use], clamp_abs=10.0).view(
+                steps, self.num_envs, self.action_dim
+            )
+        )
+        self.zs[:steps].copy_(
+            self._sanitize(payload["zs"][:n_use], clamp_abs=1e3).view(
+                steps, self.num_envs, self.z_dim
+            )
+        )
+        self.terminated[:steps].copy_(
+            payload["terminated"][:n_use]
+            .to(self.device, torch.bool)
+            .view(steps, self.num_envs, 1)
+        )
+        for name in self.aux_reward_names:
+            if name in payload["aux_rewards"]:
+                self.aux_rewards[name][:steps].copy_(
+                    torch.nan_to_num(
+                        payload["aux_rewards"][name][:n_use].to(
+                            self.device, torch.float32
+                        ),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    )
+                    .clamp(-1e4, 1e4)
+                    .view(steps, self.num_envs, 1)
+                )
+        # Verify step continuity against legacy next_obs["state"] so no reset edges are sampled.
+        if "next_obs" in payload and "state" in payload["next_obs"]:
+            next_st = (
+                payload["next_obs"]["state"][:n_use]
+                .to(self.device, torch.float32)
+                .view(steps, self.num_envs, -1)
+            )
+            cur_st = self.obs["state"][:steps].to(torch.float32)
+            self.valid_next[: steps - 1].copy_(
+                (cur_st[1:] - next_st[:-1]).abs().max(dim=-1).values < 1e-2
+            )
+            self.valid_next[steps - 1].fill_(False)
+        else:
+            self.valid_next[: steps - 1].fill_(True)
+            self.valid_next[steps - 1].fill_(False)
+        self.filled_steps = steps
+        self.cursor = steps % self.num_steps
+        self._prev_next_state = None

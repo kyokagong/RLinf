@@ -61,6 +61,11 @@ class BFMZeroPolicy(nn.Module, BasePolicy):
         hidden_dim: int = 512,
         backward_hidden_dim: int = 256,
         num_blocks: int = 2,
+        actor_num_blocks: int | None = None,
+        forward_num_blocks: int | None = None,
+        critic_num_blocks: int | None = None,
+        backward_num_blocks: int | None = None,
+        discriminator_num_blocks: int | None = None,
         actor_std: float = 0.2,
         norm_z: bool = True,
         obs_clip: float = 10.0,
@@ -78,6 +83,12 @@ class BFMZeroPolicy(nn.Module, BasePolicy):
         self.actor_std = float(actor_std)
         self.norm_z = bool(norm_z)
 
+        n_actor = int(num_blocks if actor_num_blocks is None else actor_num_blocks)
+        n_forward = int(num_blocks if forward_num_blocks is None else forward_num_blocks)
+        n_critic = int(num_blocks if critic_num_blocks is None else critic_num_blocks)
+        n_backward = int(num_blocks if backward_num_blocks is None else backward_num_blocks)
+        n_disc = int(num_blocks if discriminator_num_blocks is None else discriminator_num_blocks)
+
         self.obs_normalizer = DictObsNormalizer(self.obs_dims, clip=obs_clip)
         self.aux_reward_normalizer = ScalarNormalizer(clip=obs_clip)
 
@@ -86,7 +97,7 @@ class BFMZeroPolicy(nn.Module, BasePolicy):
             obs_keys=self.backward_obs_keys,
             z_dim=self.z_dim,
             hidden_dim=backward_hidden_dim,
-            num_blocks=num_blocks,
+            num_blocks=n_backward,
             norm_z=self.norm_z,
         )
         self.forward_map = ParallelDualStreamNet(
@@ -98,7 +109,7 @@ class BFMZeroPolicy(nn.Module, BasePolicy):
             num_parallel=self.num_parallel,
             embed_dim=embed_dim,
             hidden_dim=hidden_dim,
-            num_blocks=num_blocks,
+            num_blocks=n_forward,
         )
         self.actor = ConditionalActor(
             obs_dims=self.obs_dims,
@@ -107,14 +118,14 @@ class BFMZeroPolicy(nn.Module, BasePolicy):
             action_dim=self.action_dim,
             embed_dim=embed_dim,
             hidden_dim=hidden_dim,
-            num_blocks=num_blocks,
+            num_blocks=n_actor,
         )
         self.discriminator = Discriminator(
             obs_dims=self.obs_dims,
             obs_keys=self.discriminator_obs_keys,
             z_dim=self.z_dim,
             hidden_dim=hidden_dim,
-            num_blocks=num_blocks,
+            num_blocks=n_disc,
         )
         if self.shared_critic:
             self.critic: nn.Module = SharedCritic(
@@ -125,7 +136,7 @@ class BFMZeroPolicy(nn.Module, BasePolicy):
                 num_parallel=self.num_parallel,
                 embed_dim=embed_dim,
                 hidden_dim=hidden_dim,
-                num_blocks=num_blocks,
+                num_blocks=n_critic,
             )
             self.aux_critic: nn.Module | None = None
         else:
@@ -138,7 +149,7 @@ class BFMZeroPolicy(nn.Module, BasePolicy):
                 num_parallel=self.num_parallel,
                 embed_dim=embed_dim,
                 hidden_dim=hidden_dim,
-                num_blocks=num_blocks,
+                num_blocks=n_critic,
             )
             self.aux_critic = ParallelDualStreamNet(
                 obs_dims=self.obs_dims,
@@ -149,7 +160,7 @@ class BFMZeroPolicy(nn.Module, BasePolicy):
                 num_parallel=self.num_parallel,
                 embed_dim=embed_dim,
                 hidden_dim=hidden_dim,
-                num_blocks=num_blocks,
+                num_blocks=n_critic,
             )
 
         self.apply(orthogonal_init)
@@ -294,6 +305,11 @@ def get_model(cfg: DictConfig, torch_dtype: torch.dtype | None = None) -> BFMZer
         hidden_dim=int(cfg.get("hidden_dim", 512)),
         backward_hidden_dim=int(cfg.get("backward_hidden_dim", 256)),
         num_blocks=int(cfg.get("num_blocks", 2)),
+        actor_num_blocks=cfg.get("actor_num_blocks", None),
+        forward_num_blocks=cfg.get("forward_num_blocks", None),
+        critic_num_blocks=cfg.get("critic_num_blocks", None),
+        backward_num_blocks=cfg.get("backward_num_blocks", None),
+        discriminator_num_blocks=cfg.get("discriminator_num_blocks", None),
         actor_std=float(cfg.get("actor_std", 0.2)),
         norm_z=bool(cfg.get("norm_z", True)),
         obs_clip=float(cfg.get("obs_clip", 10.0)),

@@ -23,8 +23,9 @@ init_params:
   sim_dt: 0.002
   decimation: 10
   action_scale: 0.8
-  action_scale_mode: split
-  lower_action_scale: 0.8
+  action_scale_mode: per_joint_q1
+  hip_pitch_knee_action_scale: 1.4
+  lower_action_scale: 0.7
   upper_action_scale: 0.8
   action_clip: 1.0
   ang_vel_scale: 0.25
@@ -55,3 +56,5 @@ init_params:
     getup: 0.25
     dance: 0.22
     standing: 0.08
+  reset_sampler:
+    type: category_weighted

@@ -261,3 +261,156 @@ def test_bfm_zero_trainer_updates_all_networks_and_checkpoints(shared_critic: bo
 def test_average_rank_metrics():
     agg = _average_rank_metrics([{"a": 1.0, "b": 4.0}, {"a": 3.0, "b": 6.0}])
     assert agg == {"a": 2.0, "b": 5.0}
+
+
+def test_ipc_flat_packers_and_sync_names():
+    from rlinf.models.embodiment.bfm_zero import (
+        FlatDictBuffer,
+        FlatTensorPacker,
+        act_packet_schema,
+        obs_packet_schema,
+        sync_param_names,
+        transition_packet_schema,
+    )
+
+    actor_policy = _make_policy(shared_critic=True)
+    rollout_policy = _make_policy(shared_critic=True)
+    # Perturb actor_policy obs_normalizer buffers + actor/backward params
+    actor_policy.obs_normalizer.update(_fake_obs(16))
+    with torch.no_grad():
+        for p in actor_policy.parameters():
+            p.add_(0.123)
+
+    names = sync_param_names(actor_policy)
+    assert any(n.startswith("actor.") for n in names)
+    assert any(n.startswith("backward_map.") for n in names)
+    assert any(n.startswith("obs_normalizer.") for n in names)
+    assert not any(n.startswith("critic.") for n in names)
+    assert not any(n.startswith("forward_map.") for n in names)
+    assert not any(n.startswith("discriminator.") for n in names)
+
+    src_packer = FlatTensorPacker(actor_policy, names, device="cpu")
+    dst_packer = FlatTensorPacker(rollout_policy, names, device="cpu")
+    critic_before = next(rollout_policy.critic.parameters()).detach().clone()
+
+    dst_packer.buffer.copy_(src_packer.pack())
+    dst_packer.unpack()
+
+    for p1, p2 in zip(actor_policy.actor.parameters(), rollout_policy.actor.parameters()):
+        torch.testing.assert_close(p1, p2)
+    for p1, p2 in zip(
+        actor_policy.backward_map.parameters(), rollout_policy.backward_map.parameters()
+    ):
+        torch.testing.assert_close(p1, p2)
+    torch.testing.assert_close(
+        next(rollout_policy.critic.parameters()), critic_before
+    )
+
+    obs_dims = actor_policy.obs_dims
+    obs_buf = FlatDictBuffer(obs_packet_schema(8, obs_dims, n_traj_envs=4, seq_length=3), "cpu")
+    obs_in = {
+        "state": torch.randn(8, 50),
+        "last_action": torch.randn(8, 22),
+        "history_actor": torch.randn(8, 288),
+        "need_new_z": torch.tensor([False, False, False, False, True, False, True, True]),
+        "ref_priv_obs": torch.randn(4, 3, 138),
+    }
+    obs_buf.pack(obs_in)
+    for k, v in obs_in.items():
+        torch.testing.assert_close(obs_buf.views[k], v)
+
+    act_buf = FlatDictBuffer(act_packet_schema(8, 22, 32), "cpu")
+    act_in = {"action": torch.randn(8, 22), "z": torch.randn(8, 32)}
+    act_buf.pack(act_in)
+    torch.testing.assert_close(act_buf.views["action"], act_in["action"])
+    torch.testing.assert_close(act_buf.views["z"], act_in["z"])
+
+    trans_buf = FlatDictBuffer(
+        transition_packet_schema(8, obs_dims, 22, 32, ("action_rate", "energy")), "cpu"
+    )
+    trans_in = {
+        "action": torch.randn(8, 22),
+        "z": torch.randn(8, 32),
+        "terminated": torch.zeros(8, dtype=torch.bool),
+        "aux_action_rate": torch.randn(8),
+        "aux_energy": torch.randn(8),
+    }
+    for k, d in obs_dims.items():
+        trans_in[f"obs_{k}"] = torch.randn(8, d)
+        trans_in[f"next_obs_{k}"] = torch.randn(8, d)
+    trans_buf.pack(trans_in)
+    for k, v in trans_in.items():
+        torch.testing.assert_close(trans_buf.views[k], v)
+
+
+def test_replay_buffer_2d_and_split_depths(tmp_path):
+    from rlinf.models.embodiment.bfm_zero import BFMReplayBuffer2D, BFMZeroPolicy
+
+    # 1. Per-module num_blocks (UFO-style: Actor/Forward/Critic=6, Disc=2, Backward=2)
+    policy_split = BFMZeroPolicy(
+        obs_dims={"state": 50, "last_action": 22, "history_actor": 288, "privileged_state": 138},
+        action_dim=22,
+        z_dim=32,
+        hidden_dim=64,
+        backward_hidden_dim=32,
+        num_blocks=6,
+        backward_num_blocks=2,
+        discriminator_num_blocks=2,
+    )
+    policy_full = BFMZeroPolicy(
+        obs_dims={"state": 50, "last_action": 22, "history_actor": 288, "privileged_state": 138},
+        action_dim=22,
+        z_dim=32,
+        hidden_dim=64,
+        backward_hidden_dim=32,
+        num_blocks=6,
+    )
+    n_params = lambda m: sum(p.numel() for p in m.parameters())
+    assert n_params(policy_split.actor) == n_params(policy_full.actor)
+    assert n_params(policy_split.forward_map) == n_params(policy_full.forward_map)
+    assert n_params(policy_split.critic) == n_params(policy_full.critic)
+    assert n_params(policy_split.backward_map) < n_params(policy_full.backward_map)
+    assert n_params(policy_split.discriminator) < n_params(policy_full.discriminator)
+    policy = policy_split
+
+    # 2. 2D CPU ReplayBuffer with reset-boundary detection and slim eval snapshot
+    buf = BFMReplayBuffer2D(
+        num_steps=10,
+        num_envs=4,
+        obs_dims=policy.obs_dims,
+        action_dim=22,
+        z_dim=32,
+        aux_reward_names=("action_rate",),
+        device="cpu",
+        storage_dtype=torch.bfloat16,
+    )
+    # Feed 6 sequential steps; simulate an episode reset on env 0 between step 2 and 3
+    cur = _fake_obs(4)
+    for step in range(6):
+        nxt = {k: v + 0.05 for k, v in cur.items()}
+        buf.add_batch(
+            obs=cur,
+            action=torch.zeros(4, 22),
+            next_obs=nxt,
+            terminated=torch.zeros(4, dtype=torch.bool),
+            z=torch.ones(4, 32),
+            aux_rewards={"action_rate": torch.zeros(4)},
+        )
+        cur = {k: v.clone() for k, v in nxt.items()}
+        if step == 2:
+            cur["state"][0].add_(5.0)  # Large jump mimics reset on env 0
+
+    assert len(buf) == 5 * 4
+    assert not bool(buf.valid_next[2, 0].item())
+    assert bool(buf.valid_next[2, 1].item())
+
+    batch = buf.sample(16, target_device="cpu")
+    # Every sampled pair must have next_obs["state"] == obs["state"] + 0.05 (no cross-reset pair!)
+    diff = (batch["next_observation"]["state"] - batch["observation"]["state"] - 0.05).abs().max()
+    assert diff.item() < 0.05
+
+    eval_path = tmp_path / "replay_rank_0.pt"
+    buf.save_eval_sample(eval_path, max_samples=12)
+    loaded = torch.load(eval_path, map_location="cpu", weights_only=False)
+    assert loaded["format"] == "eval_sample_v1"
+    assert loaded["next_obs"]["privileged_state"].shape == (12, 138)

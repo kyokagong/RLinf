@@ -23,7 +23,7 @@ runner:
   logger:
     log_path: "../results"
     project_name: rlinf
-    experiment_name: "mjlab_bfm_zero_q1_v6_ufo_rr16_1000"
+    experiment_name: "mjlab_bfm_zero_q1_v8_ufo_full_1000"
     logger_backends: ["tensorboard"]
   max_epochs: 1000
   max_steps: -1
@@ -40,6 +40,7 @@ algorithm:
   loss_type: bfm_zero
   group_size: 1
   gamma: 0.98
+  replay_ratio: 16
   collect_steps_per_epoch: 4
   updates_per_epoch: 64
   warmup_collect_steps: 32
@@ -47,6 +48,7 @@ algorithm:
   rollout_expert_z_ratio: 0.5
   rollout_expert_traj_ratio: 0.5
   rollout_expert_traj_length: 250
+  rollout_z_pool_size: 1024
   seq_length: 8
   ortho_coef: 100.0
   q_loss_coef: 0.0
@@ -78,8 +80,13 @@ algorithm:
     feet_slip: 1.0
     energy: 0.01
   replay_buffer:
-    capacity_per_rank: 1048576
+    layout: 2d
+    device: gpu
+    num_steps: 5000
+    capacity_per_rank: 5120000
     storage_dtype: bfloat16
+    save_full_replay: false
+    eval_replay_sample_size: 65536
 
 env:
   group_name: EnvGroup
@@ -102,6 +109,8 @@ rollout:
 actor:
   group_name: ActorGroup
   training_backend: fsdp
+  fsdp_config:
+    sharding_strategy: no_shard
   micro_batch_size: 1024
   global_batch_size: 4096
   seed: 42
@@ -136,6 +145,8 @@ actor:
     hidden_dim: 1024
     backward_hidden_dim: 256
     num_blocks: 6
+    backward_num_blocks: 2
+    discriminator_num_blocks: 2
     actor_std: 0.05
     norm_z: true
     obs_clip: 10.0

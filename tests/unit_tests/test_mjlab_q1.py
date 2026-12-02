@@ -138,3 +138,30 @@ def test_q1_motion_lib_loads_walk_getup_dance_with_mujoco_fk(tmp_path: Path):
     )
     assert mlib2.clip_names == mlib.clip_names
     torch.testing.assert_close(mlib2.body_pos_w, mlib.body_pos_w)
+
+    # Test all 3 configurable ResetSampler modes
+    from rlinf.envs.sim.mjlab.reset_sampler import build_reset_sampler
+
+    for mode in ("category_weighted", "uniform", "return_prioritized"):
+        sampler = build_reset_sampler({"type": mode, "update_interval": 1}, mlib)
+        sm_ids, sf_ids = sampler.sample(16)
+        assert sm_ids.shape == (16,) and sf_ids.shape == (16,)
+        assert (sm_ids >= 0).all() and (sm_ids < mlib.num_motions).all()
+        assert (sf_ids >= 0).all() and (sf_ids < mlib.lengths[sm_ids]).all()
+        if mode == "return_prioritized":
+            # Failing bin 0 should increase its probability relative to succeeding bins
+            zero_m = torch.zeros(4, dtype=torch.long)
+            zero_f = torch.zeros(4, dtype=torch.long)
+            sampler.record_feedback(
+                motion_ids=zero_m,
+                frame_ids=zero_f,
+                rewards=torch.zeros(4),
+                failed=torch.ones(4, dtype=torch.bool),
+                clip_end=torch.zeros(4, dtype=torch.bool),
+                timed_out=torch.zeros(4, dtype=torch.bool),
+            )
+            assert sampler.probs[0].item() > sampler.probs[-1].item()
+            sd = sampler.state_dict()
+            sampler2 = build_reset_sampler({"type": mode, "update_interval": 1}, mlib)
+            sampler2.load_state_dict(sd)
+            torch.testing.assert_close(sampler2.probs, sampler.probs)

@@ -486,12 +486,14 @@ def prepare_actions(
             raw_chunk_actions=raw_chunk_actions,
             model_type=model_type,
         )
+<<<<<<< HEAD
     elif env_type == SupportedEnvType.MJLAB:
         chunk_actions = (
             torch.from_numpy(raw_chunk_actions)
             if isinstance(raw_chunk_actions, np.ndarray)
             else raw_chunk_actions
         )
+=======
     elif env_type == SupportedEnvType.DEXJOCO:
         chunk_actions = prepare_actions_for_dexjoco(
             raw_chunk_actions=raw_chunk_actions,
@@ -502,6 +504,7 @@ def prepare_actions(
             chunk_actions[..., -1] = (chunk_actions[..., -1] > 0.5).astype(np.float32)
     elif env_type == SupportedEnvType.SIMPLE:
         chunk_actions = prepare_actions_for_simple(raw_chunk_actions)
+>>>>>>> 717fcd0b3b7447ce7ea39f6fd42861a1e9d6539c
     else:
         chunk_actions = raw_chunk_actions
 

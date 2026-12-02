@@ -45,13 +45,38 @@ def main(cfg) -> None:
     use_training_pipeline = bool(cfg.runner.get("use_training_pipeline", False))
 
     if cfg.algorithm.loss_type == "bfm_zero":
+        if use_training_pipeline:
+            raise ValueError(
+                "runner.use_training_pipeline=True is not supported for bfm_zero."
+            )
         from rlinf.runners.bfm_zero_runner import BFMZeroRunner
-        from rlinf.workers.actor.bfm_zero_worker import BFMZeroWorker
+        from rlinf.workers.actor.fsdp_bfm_zero_policy_worker import (
+            BFMZeroFSDPActorWorker,
+        )
+        from rlinf.workers.env.bfm_zero_env_worker import BFMZeroEnvWorker
+        from rlinf.workers.rollout.hf.bfm_zero_rollout_worker import (
+            BFMZeroRolloutWorker,
+        )
 
-        actor_group = BFMZeroWorker.create_group(cfg).launch(
+        actor_group = BFMZeroFSDPActorWorker.create_group(cfg).launch(
             cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
         )
-        runner = BFMZeroRunner(cfg=cfg, actor=actor_group)
+        rollout_placement = component_placement.get_strategy("rollout")
+        rollout_group = BFMZeroRolloutWorker.create_group(cfg).launch(
+            cluster,
+            name=cfg.rollout.group_name,
+            placement_strategy=rollout_placement,
+        )
+        env_placement = component_placement.get_strategy("env")
+        env_group = BFMZeroEnvWorker.create_group(cfg).launch(
+            cluster, name=cfg.env.group_name, placement_strategy=env_placement
+        )
+        runner = BFMZeroRunner(
+            cfg=cfg,
+            actor=actor_group,
+            rollout=rollout_group,
+            env=env_group,
+        )
         runner.init_workers()
         runner.run()
         return
@@ -114,6 +139,16 @@ def main(cfg) -> None:
         from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
 
         actor_worker_cls = EmbodiedNFTFSDPPolicy
+    elif cfg.algorithm.loss_type == "supermimic":
+        if use_training_pipeline:
+            raise ValueError(
+                "runner.use_training_pipeline=True is not supported for supermimic."
+            )
+        from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
+            EmbodiedSuperMimicFSDPPolicy,
+        )
+
+        actor_worker_cls = EmbodiedSuperMimicFSDPPolicy
     elif cfg.algorithm.loss_type == "embodied_refl":
         if use_training_pipeline:
             raise ValueError(
@@ -153,6 +188,10 @@ def main(cfg) -> None:
         from rlinf.runners.refl_runner import ReFLRunner
 
         runner_cls = ReFLRunner
+    elif cfg.algorithm.loss_type == "supermimic":
+        from rlinf.runners.supermimic_runner import SuperMimicRunner
+
+        runner_cls = SuperMimicRunner
 
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
@@ -161,6 +200,12 @@ def main(cfg) -> None:
         from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
 
         rollout_worker_cls = PhyAIRolloutWorker
+    elif rollout_backend == "huggingface" and cfg.algorithm.loss_type == "supermimic":
+        from rlinf.workers.rollout.hf.supermimic_rollout_worker import (
+            SuperMimicRolloutWorker,
+        )
+
+        rollout_worker_cls = SuperMimicRolloutWorker
     elif rollout_backend == "huggingface":
         from rlinf.workers.rollout.hf.huggingface_worker import (
             MultiStepRolloutWorker,
@@ -180,7 +225,12 @@ def main(cfg) -> None:
 
     # Create env worker group
     env_placement = component_placement.get_strategy("env")
-    env_group = EnvWorker.create_group(cfg).launch(
+    env_worker_cls = EnvWorker
+    if cfg.algorithm.loss_type == "supermimic":
+        from rlinf.workers.env.supermimic_env_worker import SuperMimicEnvWorker
+
+        env_worker_cls = SuperMimicEnvWorker
+    env_group = env_worker_cls.create_group(cfg).launch(
         cluster, name=cfg.env.group_name, placement_strategy=env_placement
     )
 

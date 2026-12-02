@@ -594,3 +594,34 @@ class Q1MotionLib:
             dim=-1,
         )
         return {"state": state, "privileged_state": privileged_state}
+
+
+def build_q1_motion_lib(env_cfg: Any, device: torch.device | str) -> Q1MotionLib:
+    """Build ``Q1MotionLib`` from an ``env.train``/``env.eval`` Hydra config."""
+    from .q1_spec import Q1_DECIMATION, Q1_PHYSICS_DT, load_q1_hardware_profile
+
+    init_params = env_cfg.get("init_params", {}) or {}
+    asset_root = str(
+        init_params.get("asset_root", "/data/kk/data/q1_bfm_clean_v3")
+    )
+    sim_dt = float(init_params.get("sim_dt", Q1_PHYSICS_DT))
+    decimation = int(init_params.get("decimation", Q1_DECIMATION))
+    dt = sim_dt * decimation
+    profile = load_q1_hardware_profile(asset_root)
+    cat_weights = init_params.get("category_weights", None)
+    return Q1MotionLib(
+        asset_root=asset_root,
+        device=device,
+        target_fps=1.0 / dt,
+        include_groups=init_params.get(
+            "motion_groups", ("amass", "official", "lafan1", "standing")
+        ),
+        include_prefixes=init_params.get("motion_prefixes", None),
+        exclude_prefixes=init_params.get("exclude_prefixes", None),
+        max_clips_per_group=init_params.get("max_clips_per_group", None),
+        max_total_clips=init_params.get("max_total_clips", None),
+        cache_dir=init_params.get("motion_cache_dir", None),
+        default_joint_pos=profile.home_pos,
+        category_weights=dict(cat_weights) if cat_weights is not None else None,
+        slice_getup_clips=bool(init_params.get("slice_getup_clips", False)),
+    )

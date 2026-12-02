@@ -15,9 +15,24 @@
 """Standalone MJLab humanoid simulation backend for RLinf."""
 
 from .mjlab_bfm_env import MJLabQ1BFMEnv
+from .reset_sampler import (
+    BaseResetSampler,
+    CategoryWeightedResetSampler,
+    ReturnPrioritizedResetSampler,
+    UniformResetSampler,
+    build_reset_sampler,
+)
 
 REGISTER_MJLAB_ENVS = {
     "Q1-BFMZero-v1": MJLabQ1BFMEnv,
 }
 
-__all__ = ["MJLabQ1BFMEnv", "REGISTER_MJLAB_ENVS"]
+__all__ = [
+    "BaseResetSampler",
+    "CategoryWeightedResetSampler",
+    "MJLabQ1BFMEnv",
+    "REGISTER_MJLAB_ENVS",
+    "ReturnPrioritizedResetSampler",
+    "UniformResetSampler",
+    "build_reset_sampler",
+]
