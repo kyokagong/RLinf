@@ -314,17 +314,31 @@ class BFMZeroFSDPActorWorker(Worker):
             obs = {k: views[f"obs_{k}"] for k in obs_keys}
             next_obs = {k: views[f"next_obs_{k}"] for k in obs_keys}
             aux_rewards = {name: views[f"aux_{name}"] for name in aux_names}
-            self.replay_buffer.add_batch(
-                obs=obs,
-                action=views["action"],
-                next_obs=next_obs,
-                terminated=views["terminated"],
-                z=views["z"],
-                aux_rewards=aux_rewards,
-            )
+            if isinstance(self.replay_buffer, BFMReplayBuffer2D):
+                self.replay_buffer.add_batch(
+                    obs=obs,
+                    action=views["action"],
+                    next_obs=next_obs,
+                    terminated=views["terminated"],
+                    z=views["z"],
+                    aux_rewards=aux_rewards,
+                    reset_mask=views["reset_mask"],
+                )
+            else:
+                self.replay_buffer.add_batch(
+                    obs=obs,
+                    action=views["action"],
+                    next_obs=next_obs,
+                    terminated=views["terminated"],
+                    z=views["z"],
+                    aux_rewards=aux_rewards,
+                )
             self.local_env_steps += self.num_envs
 
-        return {"env/replay_size": float(len(self.replay_buffer))}
+        out: dict[str, float] = {"env/replay_size": float(len(self.replay_buffer))}
+        if isinstance(self.replay_buffer, BFMReplayBuffer2D):
+            out["env/replay_valid_next_frac"] = self.replay_buffer.valid_next_fraction()
+        return out
 
     @Worker.timer("update")
     def update(self, num_updates: int) -> dict[str, float]:

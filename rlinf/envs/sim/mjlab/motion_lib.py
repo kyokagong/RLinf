@@ -68,6 +68,16 @@ def quat_mul(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
     )
 
 
+def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Rotate 3D vector(s) ``v`` by unit wxyz quaternion(s) ``q``."""
+    q_w = q[..., :1]
+    q_vec = q[..., 1:]
+    a = v * (2.0 * q_w * q_w - 1.0)
+    b = torch.cross(q_vec, v, dim=-1) * (2.0 * q_w)
+    c = q_vec * (torch.sum(q_vec * v, dim=-1, keepdim=True) * 2.0)
+    return a + b + c
+
+
 def quat_rotate_inverse(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Rotate 3D vector(s) ``v`` from world frame into body frame defined by wxyz ``q``."""
     q_w = q[..., :1]
@@ -76,6 +86,26 @@ def quat_rotate_inverse(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     b = torch.cross(q_vec, v, dim=-1) * (2.0 * q_w)
     c = q_vec * (torch.sum(q_vec * v, dim=-1, keepdim=True) * 2.0)
     return a - b + c
+
+
+def calc_heading_quat_inv(q: torch.Tensor) -> torch.Tensor:
+    """Return wxyz quaternion removing only yaw (heading) around world +Z."""
+    ref_x = torch.zeros_like(q[..., :3])
+    ref_x[..., 0] = 1.0
+    rot_x = quat_rotate(q, ref_x)
+    heading = torch.atan2(rot_x[..., 1], rot_x[..., 0])
+    half = -0.5 * heading
+    zeros = torch.zeros_like(half)
+    return torch.stack([torch.cos(half), zeros, zeros, torch.sin(half)], dim=-1)
+
+
+def quat_to_tan_norm(q: torch.Tensor) -> torch.Tensor:
+    """Represent wxyz quaternion(s) as 6D [tangent(+X), normal(+Z)] rotation vectors."""
+    ref_tan = torch.zeros_like(q[..., :3])
+    ref_tan[..., 0] = 1.0
+    ref_norm = torch.zeros_like(q[..., :3])
+    ref_norm[..., 2] = 1.0
+    return torch.cat([quat_rotate(q, ref_tan), quat_rotate(q, ref_norm)], dim=-1)
 
 
 def quat_slerp_np(q0: np.ndarray, q1: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -162,8 +192,8 @@ def _compute_fk_mujoco(
     dof_pos: np.ndarray,
     tracked_bodies: Sequence[str],
     dt: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute world-frame tracked body positions and linear velocities via MuJoCo FK."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute world-frame tracked body positions, wxyz orientations, and linear velocities."""
     import mujoco
 
     model = mujoco.MjModel.from_xml_path(str(mjcf_path))
@@ -176,18 +206,20 @@ def _compute_fk_mujoco(
     num_frames = root_pos.shape[0]
     num_bodies = len(body_ids)
     body_pos = np.empty((num_frames, num_bodies, 3), dtype=np.float32)
+    body_quat = np.empty((num_frames, num_bodies, 4), dtype=np.float32)
     for t in range(num_frames):
         data.qpos[:3] = root_pos[t]
         data.qpos[3:7] = root_quat_wxyz[t]
         data.qpos[7 : 7 + Q1_NUM_DOF] = dof_pos[t]
         mujoco.mj_forward(model, data)
         body_pos[t] = data.xpos[body_ids]
+        body_quat[t] = data.xquat[body_ids]
 
     body_vel = np.zeros_like(body_pos)
     if num_frames >= 2:
         body_vel[:-1] = (body_pos[1:] - body_pos[:-1]) / dt
         body_vel[-1] = body_vel[-2]
-    return body_pos, body_vel
+    return body_pos, body_quat, body_vel
 
 
 def select_q1_clip_names(
@@ -243,6 +275,7 @@ class MotionStateBatch:
     dof_pos: torch.Tensor  # [B, 22]
     dof_vel: torch.Tensor  # [B, 22]
     body_pos_w: torch.Tensor  # [B, K, 3]
+    body_quat_w: torch.Tensor  # [B, K, 4] wxyz
     body_vel_w: torch.Tensor  # [B, K, 3]
 
 
@@ -250,6 +283,8 @@ def classify_q1_clip_category(clip_name: str) -> str:
     """Classify a Q1 motion clip into balanced training categories."""
     if clip_name == "standing":
         return "standing"
+    if clip_name == "official_lie" or clip_name.endswith("_lie"):
+        return "other"
     if clip_name.startswith(("fallAndGetUp", "floor", "official_")):
         return "getup"
     if clip_name.startswith(("walk", "run", "sprint", "command_")):
@@ -366,6 +401,7 @@ class Q1MotionLib:
         if cache_dir is not None:
             key_src = json.dumps(
                 {
+                    "schema_version": 2,
                     "root": str(self.asset_root.resolve()),
                     "fps": self.target_fps,
                     "clips": self.clip_names,
@@ -397,6 +433,7 @@ class Q1MotionLib:
         dof_pos_list: list[np.ndarray] = []
         dof_vel_list: list[np.ndarray] = []
         body_pos_list: list[np.ndarray] = []
+        body_quat_list: list[np.ndarray] = []
         body_vel_list: list[np.ndarray] = []
         lengths: list[int] = []
         kept_names: list[str] = []
@@ -448,7 +485,7 @@ class Q1MotionLib:
                 dq[:-1] = (q[1:] - q[:-1]) / self.dt
                 dq[-1] = dq[-2]
 
-                bpos, bvel = _compute_fk_mujoco(
+                bpos, bquat, bvel = _compute_fk_mujoco(
                     mjcf_path, rp, rq, q, Q1_TRACKED_BODIES, self.dt
                 )
                 root_pos_list.append(rp)
@@ -458,6 +495,7 @@ class Q1MotionLib:
                 dof_pos_list.append(q)
                 dof_vel_list.append(dq)
                 body_pos_list.append(bpos)
+                body_quat_list.append(bquat)
                 body_vel_list.append(bvel)
                 lengths.append(int(rp.shape[0]))
                 kept_names.append(sub_name)
@@ -477,6 +515,7 @@ class Q1MotionLib:
             "dof_pos": torch.from_numpy(np.concatenate(dof_pos_list, axis=0)),
             "dof_vel": torch.from_numpy(np.concatenate(dof_vel_list, axis=0)),
             "body_pos_w": torch.from_numpy(np.concatenate(body_pos_list, axis=0)),
+            "body_quat_w": torch.from_numpy(np.concatenate(body_quat_list, axis=0)),
             "body_vel_w": torch.from_numpy(np.concatenate(body_vel_list, axis=0)),
         }
         if cache_path is not None:
@@ -504,6 +543,7 @@ class Q1MotionLib:
         self.dof_pos = payload["dof_pos"].to(self.device)
         self.dof_vel = payload["dof_vel"].to(self.device)
         self.body_pos_w = payload["body_pos_w"].to(self.device)
+        self.body_quat_w = payload["body_quat_w"].to(self.device)
         self.body_vel_w = payload["body_vel_w"].to(self.device)
         self.num_motions = len(self.clip_names)
         self.total_frames = int(self.root_pos.shape[0])
@@ -555,6 +595,7 @@ class Q1MotionLib:
             dof_pos=self.dof_pos[global_idx],
             dof_vel=self.dof_vel[global_idx],
             body_pos_w=self.body_pos_w[global_idx],
+            body_quat_w=self.body_quat_w[global_idx],
             body_vel_w=self.body_vel_w[global_idx],
         )
 
@@ -576,11 +617,15 @@ class Q1MotionLib:
         ang_vel_scaled = root_ang_vel_b * ang_vel_scale
         state = torch.cat([q_rel, dq_scaled, projected_gravity, ang_vel_scaled], dim=-1)
 
-        # Local tracked body positions and velocities expressed in root frame
+        # Heading-aligned (yaw-removed) tracked body positions, 6D tan-norm rotations, and velocities
         rel_body_pos_w = batch.body_pos_w - batch.root_pos[:, None, :]
-        q_exp = batch.root_quat_wxyz[:, None, :].expand(-1, rel_body_pos_w.shape[1], -1)
-        local_body_pos = quat_rotate_inverse(q_exp, rel_body_pos_w).reshape(n, -1)
-        local_body_vel = quat_rotate_inverse(q_exp, batch.body_vel_w).reshape(n, -1)
+        heading_rot_inv = calc_heading_quat_inv(batch.root_quat_wxyz)
+        hq_exp = heading_rot_inv[:, None, :].expand(-1, rel_body_pos_w.shape[1], -1)
+        local_body_pos = quat_rotate(hq_exp, rel_body_pos_w).reshape(n, -1)
+        local_body_rot = quat_to_tan_norm(quat_mul(hq_exp, batch.body_quat_w)).reshape(
+            n, -1
+        )
+        local_body_vel = quat_rotate(hq_exp, batch.body_vel_w).reshape(n, -1)
         root_height = batch.root_pos[:, 2:3]
 
         privileged_state = torch.cat(
@@ -588,6 +633,7 @@ class Q1MotionLib:
                 root_lin_vel_b,
                 root_height,
                 local_body_pos,
+                local_body_rot,
                 local_body_vel,
                 state,
             ],

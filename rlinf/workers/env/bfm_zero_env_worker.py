@@ -86,6 +86,10 @@ class BFMZeroEnvWorker(Worker):
         self._eval_obs_buf: FlatDictBuffer | None = None
         self._eval_act_buf: torch.Tensor | None = None
         self._eval_buf_key: tuple[int, int] | None = None
+        self._prev_env_reset: torch.Tensor | None = None
+        self.reset_traj_on_switch = bool(
+            (self.cfg.algorithm or {}).get("reset_traj_on_switch", False)
+        )
 
     def _sync_stream(self) -> None:
         if self.torch_platform is not None and self.torch_platform.is_available():
@@ -192,12 +196,26 @@ class BFMZeroEnvWorker(Worker):
         if n == 0:
             return
         mlib = self.env.motion_lib
+    @torch.no_grad()
+    def _resample_traj_context(self, traj_env_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Resample reference trajectory indices without teleporting physical state (UFO-aligned)."""
+        assert self.env is not None
+        assert self.traj_motion_ids is not None
+        assert self.traj_frame_ids is not None and self.traj_steps is not None
+        mlib = self.env.motion_lib
+        n = int(traj_env_ids.numel())
         m_ids, f_ids = self.env.reset_sampler.sample(n, generator=self.env._rng)
         max_start = (mlib.lengths[m_ids] - 2).clamp_min(0)
         f_ids = torch.minimum(f_ids, max_start)
         self.traj_motion_ids[traj_env_ids] = m_ids
         self.traj_frame_ids[traj_env_ids] = f_ids
         self.traj_steps[traj_env_ids] = 0
+        return m_ids, f_ids
+
+    @torch.no_grad()
+    def _reset_traj_envs(self, traj_env_ids: torch.Tensor) -> None:
+        m_ids, f_ids = self._resample_traj_context(traj_env_ids)
+        assert self.env is not None
         self.env.reset_envs(
             traj_env_ids,
             fixed_motion_ids=m_ids,
@@ -233,12 +251,21 @@ class BFMZeroEnvWorker(Worker):
         self.current_obs, _ = self.env.reset(seed=seed)
         self.steps_since_z_sample.zero_()
         self.need_new_z.fill_(True)
+        if self._prev_env_reset is None:
+            self._prev_env_reset = torch.ones(
+                self.num_envs, dtype=torch.bool, device=self.device
+            )
+        else:
+            self._prev_env_reset.fill_(True)
         if self.n_traj_envs > 0:
             all_traj = torch.arange(
                 self.n_traj_envs, dtype=torch.long, device=self.device
             )
-            self._reset_traj_envs(all_traj)
-            self.current_obs = self.env._compute_observations(add_noise=True)
+            if self.reset_traj_on_switch:
+                self._reset_traj_envs(all_traj)
+                self.current_obs = self.env._compute_observations(add_noise=True)
+            else:
+                self._resample_traj_context(all_traj)
             self.need_new_z[: self.n_traj_envs] = False
 
     def set_local_env_steps(self, steps: int) -> None:
@@ -288,10 +315,12 @@ class BFMZeroEnvWorker(Worker):
 
             next_obs, _, terminated, truncated, info = self.env.step(action)
 
+            assert self._prev_env_reset is not None
             trans_payload: dict[str, torch.Tensor] = {
                 "action": action,
                 "z": z,
                 "terminated": terminated,
+                "reset_mask": self._prev_env_reset,
             }
             term_obs = info["terminal_obs"]
             for key in self.obs_dims:
@@ -305,6 +334,7 @@ class BFMZeroEnvWorker(Worker):
             self.send_tensor(self._trans_buf.buffer, actor_group, rank)
 
             self.current_obs = next_obs
+            self._prev_env_reset = terminated | truncated
             self.steps_since_z_sample += 1
             self.local_env_steps += self.num_envs
 
@@ -341,8 +371,13 @@ class BFMZeroEnvWorker(Worker):
                 traj_done = terminated[:n_t] | truncated[:n_t] | timed_out | clip_end
                 if traj_done.any():
                     reset_idx = torch.nonzero(traj_done, as_tuple=False).squeeze(-1)
-                    self._reset_traj_envs(reset_idx)
-                    self.current_obs = self.env._compute_observations(add_noise=True)
+                    if self.reset_traj_on_switch:
+                        self._reset_traj_envs(reset_idx)
+                        self._prev_env_reset[reset_idx] = True
+                        self.current_obs = self.env._compute_observations(add_noise=True)
+                    else:
+                        # UFO-aligned: switch tracking_z in-place without teleporting physical state.
+                        self._resample_traj_context(reset_idx)
 
             self.need_new_z.fill_(False)
             if n_t < self.num_envs:

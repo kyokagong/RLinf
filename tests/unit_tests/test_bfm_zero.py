@@ -332,6 +332,7 @@ def test_ipc_flat_packers_and_sync_names():
         "action": torch.randn(8, 22),
         "z": torch.randn(8, 32),
         "terminated": torch.zeros(8, dtype=torch.bool),
+        "reset_mask": torch.zeros(8, dtype=torch.bool),
         "aux_action_rate": torch.randn(8),
         "aux_energy": torch.randn(8),
     }
@@ -399,6 +400,7 @@ def test_replay_buffer_2d_and_split_depths(tmp_path):
         cur = {k: v.clone() for k, v in nxt.items()}
         if step == 2:
             cur["state"][0].add_(5.0)  # Large jump mimics reset on env 0
+            cur["privileged_state"][0].add_(5.0)
 
     assert len(buf) == 5 * 4
     assert not bool(buf.valid_next[2, 0].item())
@@ -414,3 +416,65 @@ def test_replay_buffer_2d_and_split_depths(tmp_path):
     loaded = torch.load(eval_path, map_location="cpu", weights_only=False)
     assert loaded["format"] == "eval_sample_v1"
     assert loaded["next_obs"]["privileged_state"].shape == (12, 138)
+
+
+def test_replay_buffer_2d_valid_next_under_obs_noise_and_ufo_normalizers():
+    """Explicit reset_mask keeps valid_next exact under obs_noise_std=0.01, and normalizers match UFO."""
+    from rlinf.models.embodiment.bfm_zero import BFMReplayBuffer2D
+
+    obs_dims = {"state": 50, "last_action": 22, "history_actor": 288, "privileged_state": 138}
+    buf = BFMReplayBuffer2D(
+        num_steps=16,
+        num_envs=8,
+        obs_dims=obs_dims,
+        action_dim=22,
+        z_dim=32,
+        aux_reward_names=("penalty_action_rate",),
+        device="cpu",
+        storage_dtype=torch.bfloat16,
+    )
+    cur = _fake_obs(8)
+    prev_reset = torch.ones(8, dtype=torch.bool)
+    for step in range(10):
+        nxt = {k: v + 0.02 for k, v in cur.items()}
+        # Re-sample fresh obs noise on state every step (simulating env obs_noise_std=0.01)
+        noisy_obs = {k: v.clone() for k, v in cur.items()}
+        noisy_obs["state"] = noisy_obs["state"] + torch.randn_like(noisy_obs["state"]) * 0.01
+        buf.add_batch(
+            obs=noisy_obs,
+            action=torch.zeros(8, 22),
+            next_obs=nxt,
+            terminated=torch.zeros(8, dtype=torch.bool),
+            z=torch.ones(8, 32),
+            aux_rewards={"penalty_action_rate": torch.zeros(8)},
+            reset_mask=prev_reset,
+        )
+        cur = {k: v.clone() for k, v in nxt.items()}
+        prev_reset = torch.zeros(8, dtype=torch.bool)
+        if step == 4:
+            prev_reset[0] = True  # Only env 0 resets between step 4 and 5
+
+    # 9 transitions x 8 envs = 72 slots; only (step=4, env=0) reset -> 71/72 valid (~98.6%)
+    frac = buf.valid_next_fraction()
+    assert frac > 0.95, f"Expected valid_next_fraction > 0.95 under obs noise, got {frac}"
+    assert not bool(buf.valid_next[4, 0].item())
+    assert bool(buf.valid_next[4, 1].item())
+
+    # Verify UFO EMA aux reward normalizer preserves sign and zero
+    from rlinf.models.embodiment.bfm_zero.networks import DictObsNormalizer, ScalarNormalizer
+
+    aux_norm = ScalarNormalizer(tau=0.99, translate=False, scale=True)
+    aux_norm.train()
+    penalties = -torch.linspace(0.5, 4.5, 64).unsqueeze(-1)
+    normed = aux_norm(penalties)
+    assert (normed < 0.0).all()
+    aux_norm.eval()
+    assert float(aux_norm(torch.zeros(1, 1)).item()) == 0.0
+
+    # Verify UFO BatchNorm1d obs normalizer tracks recent stats cleanly
+    obs_norm = DictObsNormalizer({"state": 50}, momentum=0.01)
+    x = torch.randn(64, 50) * 3.0 + 5.0
+    obs_norm.update({"state": x})
+    obs_norm.eval()
+    y = obs_norm({"state": x})["state"]
+    assert torch.isfinite(y).all() and y.shape == (64, 50)

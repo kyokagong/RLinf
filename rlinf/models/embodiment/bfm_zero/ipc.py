@@ -220,6 +220,7 @@ def transition_packet_schema(
             ("action", (num_envs, int(action_dim)), torch.float32),
             ("z", (num_envs, int(z_dim)), torch.float32),
             ("terminated", (num_envs,), torch.bool),
+            ("reset_mask", (num_envs,), torch.bool),
         ]
     )
     for name in sorted(aux_reward_names):

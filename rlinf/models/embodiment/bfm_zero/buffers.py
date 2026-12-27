@@ -505,6 +505,7 @@ class BFMReplayBuffer2D:
         terminated: torch.Tensor,
         z: torch.Tensor,
         aux_rewards: Mapping[str, torch.Tensor],
+        reset_mask: torch.Tensor | None = None,
     ) -> None:
         n = int(action.shape[0])
         if n != self.num_envs:
@@ -512,22 +513,32 @@ class BFMReplayBuffer2D:
                 f"BFMReplayBuffer2D expects batch size == num_envs ({self.num_envs}), got {n}."
             )
         t = self.cursor
-        obs_state_clean = torch.nan_to_num(
-            obs["state"].detach().to(self.device, torch.float32),
+        # Use explicit reset_mask when provided (exact under obs_noise_std > 0);
+        # otherwise fall back to comparing noiseless privileged_state (or state).
+        cmp_key = "privileged_state" if "privileged_state" in obs else "state"
+        obs_cmp = torch.nan_to_num(
+            obs[cmp_key].detach().to(self.device, torch.float32),
             nan=0.0,
             posinf=0.0,
             neginf=0.0,
         ).clamp(-1e4, 1e4)
-        next_state_clean = torch.nan_to_num(
-            next_obs["state"].detach().to(self.device, torch.float32),
+        next_cmp = torch.nan_to_num(
+            next_obs[cmp_key].detach().to(self.device, torch.float32),
             nan=0.0,
             posinf=0.0,
             neginf=0.0,
         ).clamp(-1e4, 1e4)
 
-        if self._prev_next_state is not None and self.filled_steps > 0:
+        if self.filled_steps > 0:
             prev_t = (t - 1) % self.num_steps
-            same_ep = (obs_state_clean - self._prev_next_state).abs().max(dim=-1).values < 1e-2
+            if reset_mask is not None:
+                same_ep = ~reset_mask.detach().reshape(self.num_envs).to(
+                    self.device, torch.bool
+                )
+            elif self._prev_next_state is not None:
+                same_ep = (obs_cmp - self._prev_next_state).abs().max(dim=-1).values < 1e-2
+            else:
+                same_ep = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
             self.valid_next[prev_t].copy_(same_ep)
 
         for k in self.obs_dims:
@@ -548,15 +559,19 @@ class BFMReplayBuffer2D:
                     neginf=0.0,
                 ).clamp(-1e4, 1e4)
             )
-        # Newly written slot t has no (t+1) successor yet; slot (t+1) is about to be overwritten next.
+        # Newly written slot t has no (t+1) successor yet.
         self.valid_next[t].fill_(False)
-        if self.filled_steps == self.num_steps:
-            # Overwriting slot t also invalidates slot (t-1) if it wrapped? No, prev_t already updated above.
-            # Slot t itself is no longer the successor of anything once cursor moves to (t+1).
-            pass
-        self._prev_next_state = next_state_clean
+        self._prev_next_state = next_cmp
         self.cursor = (t + 1) % self.num_steps
         self.filled_steps = min(self.num_steps, self.filled_steps + 1)
+
+    @torch.no_grad()
+    def valid_next_fraction(self) -> float:
+        """Return fraction of filled transitions with a valid (t -> t+1) successor."""
+        if self.filled_steps < 2:
+            return 0.0
+        n_rows = self.filled_steps - 1 if self.filled_steps < self.num_steps else self.num_steps
+        return float(self.valid_next[:n_rows].float().mean().item())
 
     @torch.no_grad()
     def sample(

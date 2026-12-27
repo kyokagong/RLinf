@@ -27,8 +27,12 @@ from rlinf.envs import SupportedEnvType, get_env_cls
 from rlinf.envs.sim.mjlab import MJLabQ1BFMEnv
 from rlinf.envs.sim.mjlab.motion_lib import (
     Q1MotionLib,
+    calc_heading_quat_inv,
+    quat_mul,
+    quat_rotate,
     quat_rotate_inverse,
     quat_slerp_np,
+    quat_to_tan_norm,
     quat_xyzw_to_wxyz,
     select_q1_clip_names,
 )
@@ -72,6 +76,23 @@ def test_quaternion_helpers_and_clip_selection():
     grav = torch.tensor([[0.0, 0.0, -1.0]])
     rot = quat_rotate_inverse(torch.tensor([[1.0, 0.0, 0.0, 0.0]]), grav)
     torch.testing.assert_close(rot, grav)
+
+    # Heading-only inverse removes 90-deg yaw while preserving world +Z pitch/roll
+    yaw90 = torch.tensor([[np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)]], dtype=torch.float32)
+    h_inv = calc_heading_quat_inv(yaw90)
+    torch.testing.assert_close(
+        quat_rotate(h_inv, torch.tensor([[0.0, 1.0, 0.5]])),
+        torch.tensor([[1.0, 0.0, 0.5]]),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    tan_norm = quat_to_tan_norm(quat_mul(h_inv, yaw90))
+    torch.testing.assert_close(
+        tan_norm,
+        torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 1.0]]),
+        atol=1e-5,
+        rtol=1e-5,
+    )
 
     fake_manifest = {
         "clips": {
@@ -120,7 +141,7 @@ def test_q1_motion_lib_loads_walk_getup_dance_with_mujoco_fk(tmp_path: Path):
     batch = mlib.get_frame_batch(m_ids, f_ids)
     ref_obs = mlib.build_reference_observations(batch)
     assert ref_obs["state"].shape == (8, 50)
-    assert ref_obs["privileged_state"].shape == (8, 138)
+    assert ref_obs["privileged_state"].shape == (8, 222)
     assert torch.isfinite(ref_obs["state"]).all()
     assert torch.isfinite(ref_obs["privileged_state"]).all()
 

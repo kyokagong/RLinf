@@ -106,14 +106,62 @@ class RunningMeanStd(nn.Module):
         return self.normalize(x)
 
 
-class DictObsNormalizer(nn.Module):
-    """Per-key online observation normalizer for dictionary observations."""
+class BatchNormObsNormalizer(nn.Module):
+    """UFO-aligned 1D BatchNorm observation normalizer (momentum=0.01, affine=False)."""
 
-    def __init__(self, obs_dims: Mapping[str, int], clip: float = 10.0) -> None:
+    def __init__(
+        self, dim: int, momentum: float = 0.01, eps: float = 1e-5, clip: float = 10.0
+    ) -> None:
+        super().__init__()
+        self.clip = float(clip)
+        self.bn = nn.BatchNorm1d(
+            num_features=int(dim), eps=float(eps), momentum=float(momentum), affine=False
+        )
+
+    @torch.no_grad()
+    def update(self, x: torch.Tensor) -> None:
+        x_flat = x.detach().float().reshape(-1, self.bn.num_features)
+        if x_flat.shape[0] < 2:
+            return
+        was_training = self.bn.training
+        self.bn.train(True)
+        try:
+            self.bn(x_flat)
+        finally:
+            self.bn.train(was_training)
+
+    def normalize(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        x_flat = x.float().reshape(-1, self.bn.num_features)
+        was_training = self.bn.training
+        self.bn.eval()
+        try:
+            out = self.bn(x_flat)
+        finally:
+            self.bn.train(was_training)
+        if self.clip > 0.0:
+            out = torch.clamp(out, -self.clip, self.clip)
+        return out.reshape(orig_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            self.update(x)
+        return self.normalize(x)
+
+
+class DictObsNormalizer(nn.Module):
+    """Per-key online observation normalizer for dictionary observations (UFO BatchNorm1d)."""
+
+    def __init__(
+        self, obs_dims: Mapping[str, int], clip: float = 10.0, momentum: float = 0.01
+    ) -> None:
         super().__init__()
         self.obs_dims = {k: int(v) for k, v in obs_dims.items()}
         self.normalizers = nn.ModuleDict(
-            {k: RunningMeanStd((dim,), clip=clip) for k, dim in self.obs_dims.items()}
+            {
+                k: BatchNormObsNormalizer(dim, momentum=momentum, clip=clip)
+                for k, dim in self.obs_dims.items()
+            }
         )
 
     @torch.no_grad()
@@ -133,19 +181,45 @@ class DictObsNormalizer(nn.Module):
 
 
 class ScalarNormalizer(nn.Module):
-    """Running std scaling for scalar auxiliary rewards."""
+    """UFO-aligned EMA(tau=0.99, translate=False, scale=True) normalizer for scalar aux rewards."""
 
-    def __init__(self, eps: float = 1e-5, clip: float = 10.0) -> None:
+    def __init__(
+        self,
+        tau: float = 0.99,
+        eps: float = 1e-8,
+        translate: bool = False,
+        scale: bool = True,
+        clip: float = 0.0,
+    ) -> None:
         super().__init__()
-        self.stats = RunningMeanStd((1,), eps=eps, clip=clip)
+        self.tau = float(tau)
+        self.epsilon = float(eps)
+        self.translate = bool(translate)
+        self.scale = bool(scale)
+        self.clip = float(clip)
+        self.register_buffer("mean", torch.zeros((1,), dtype=torch.float32))
+        self.register_buffer("mean_square", torch.zeros((1,), dtype=torch.float32))
+        self.register_buffer("counter", torch.zeros((1,), dtype=torch.long))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_f = x.float()
         if self.training:
-            self.stats.update(x)
-        scale = torch.sqrt(self.stats.var + self.stats.eps)
-        out = x.float() / scale
-        if self.stats.clip > 0.0:
-            out = torch.clamp(out, -self.stats.clip, self.stats.clip)
+            with torch.no_grad():
+                m = x_f.mean()
+                sm = x_f.pow(2).mean()
+                self.mean.mul_(self.tau).add_(m * (1.0 - self.tau))
+                self.mean_square.mul_(self.tau).add_(sm * (1.0 - self.tau))
+                self.counter.add_(1)
+        count = self.counter.clamp_min(1).float()
+        norm = 1.0 - (self.tau ** count)
+        ema_mean = self.mean / norm
+        ema_mean_square = self.mean_square / norm
+        var = torch.clamp(ema_mean_square - ema_mean.pow(2), min=self.epsilon)
+        translate_mean = ema_mean if self.translate else 0.0
+        scale_std = torch.sqrt(var) if self.scale else 1.0
+        out = (x_f - translate_mean) / scale_std
+        if self.clip > 0.0:
+            out = torch.clamp(out, -self.clip, self.clip)
         return out
 
 
@@ -262,22 +336,28 @@ class ParallelDualStreamNet(nn.Module):
         embed_dim: int = 256,
         hidden_dim: int = 512,
         num_blocks: int = 2,
+        embed_num_blocks: int = 1,
     ) -> None:
         super().__init__()
         self.obs_keys = tuple(obs_keys)
         self.num_parallel = int(num_parallel)
         obs_dim = sum(obs_dims[k] for k in self.obs_keys)
 
-        self.embed_z = nn.Sequential(
+        z_embed_layers: list[nn.Module] = [
             ParallelLinear(self.num_parallel, obs_dim + z_dim, embed_dim),
             nn.LayerNorm(embed_dim),
-            nn.Tanh(),
-        )
-        self.embed_sa = nn.Sequential(
+            nn.SiLU(),
+        ]
+        sa_embed_layers: list[nn.Module] = [
             ParallelLinear(self.num_parallel, obs_dim + action_dim, embed_dim),
             nn.LayerNorm(embed_dim),
-            nn.Tanh(),
-        )
+            nn.SiLU(),
+        ]
+        for _ in range(int(embed_num_blocks)):
+            z_embed_layers.append(ParallelResidualBlock(self.num_parallel, embed_dim))
+            sa_embed_layers.append(ParallelResidualBlock(self.num_parallel, embed_dim))
+        self.embed_z = nn.Sequential(*z_embed_layers)
+        self.embed_sa = nn.Sequential(*sa_embed_layers)
         trunk_layers: list[nn.Module] = [
             ParallelLinear(self.num_parallel, embed_dim * 2, hidden_dim),
             nn.LayerNorm(hidden_dim),

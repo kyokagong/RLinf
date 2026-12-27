@@ -19,21 +19,27 @@ video_cfg:
 init_params:
   id: Q1-BFMZero-v1
   num_envs: null
-  asset_root: /data/kk/data/q1_bfm_clean_v3
+  asset_root: /data/kk/data/q1_bfm_clean_v5
   sim_dt: 0.002
   decimation: 10
-  action_scale: 0.8
-  action_scale_mode: per_joint_q1
-  hip_pitch_knee_action_scale: 1.4
+  action_scale: 0.40
+  action_scale_mode: ufo_effort_kp
+  normalize_action_to: 5.0
+  soft_dof_pos_limit: 0.95
+  hip_pitch_knee_action_scale: 2.4
+  shoulder_pitch_action_scale: 1.8
   lower_action_scale: 0.7
-  upper_action_scale: 0.8
+  upper_action_scale: 1.3
   action_clip: 1.0
   ang_vel_scale: 0.25
   dof_vel_scale: 0.05
   history_len: 4
   rsi_prob: 0.8
   lie_down_init: true
-  lie_down_init_prob: 0.25
+  lie_down_init_prob: 0.20
+  push_robots: false
+  push_interval_steps: 150
+  max_push_vel_xy: 0.4
   terminate_on_fall: false
   min_root_height: 0.20
   min_upright_cos: 0.15
@@ -46,14 +52,15 @@ init_params:
     - lafan1
     - standing
   motion_prefixes: null
-  exclude_prefixes: null
+  exclude_prefixes:
+    - official_lie
   max_clips_per_group: null
   max_total_clips: null
   slice_getup_clips: false
   motion_cache_dir: /tmp/q1_motion_cache
   category_weights:
-    walk_vel: 0.45
-    getup: 0.25
+    walk_vel: 0.40
+    getup: 0.30
     dance: 0.22
     standing: 0.08
   reset_sampler:

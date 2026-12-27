@@ -197,9 +197,9 @@ def build_q1_entity_cfg(asset_root: str | Path, mjcf_path: str | Path | None = N
                 geom_names_expr=(".*_collision",),
                 contype=1,
                 conaffinity=1,
-                condim={Q1_FOOT_GEOM_REGEX: 3, ".*_collision": 1},
+                condim={".*_collision": 3},
                 priority={Q1_FOOT_GEOM_REGEX: 1, ".*": 0},
-                friction={Q1_FOOT_GEOM_REGEX: (0.6,)},
+                friction={Q1_FOOT_GEOM_REGEX: (0.8,), ".*_collision": (0.7,)},
             ),
         ),
         articulation=EntityArticulationInfoCfg(

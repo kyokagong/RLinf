@@ -235,7 +235,8 @@ def eval_fixed_z_case(
     out_dir: Path,
     reset_options: dict[str, Any] | None = None,
     z_refresh_fn: Callable[[float], torch.Tensor] | None = None,
-    z_refresh_interval: int = 8,
+    z_refresh_interval: int = 4,
+    z_ema_alpha: float = 0.3,
 ) -> dict[str, Any]:
     env.auto_reset = False
     opts = dict(reset_options) if reset_options else {"rsi_prob": 0.0}
@@ -259,7 +260,8 @@ def eval_fixed_z_case(
             cur_yaw = _quat_wxyz_to_yaw(env.robot.data.root_link_quat_w[0].detach().cpu().numpy())
             yaw_err = float(np.arctan2(np.sin(start_yaw - cur_yaw), np.cos(start_yaw - cur_yaw)))
             wz_cmd = float(np.clip(1.5 * yaw_err, -0.6, 0.6))
-            cur_z = z_refresh_fn(wz_cmd)
+            z_new = z_refresh_fn(wz_cmd)
+            cur_z = policy.project_z((1.0 - z_ema_alpha) * cur_z + z_ema_alpha * z_new)
         action = policy.act(obs, cur_z, deterministic=True)
         actions_log.append(action[0].detach().cpu().numpy())
         obs, _, terminated, truncated, info = env.step(action)
@@ -389,10 +391,25 @@ def main() -> None:
             results.append(res)
             print(json.dumps(res, ensure_ascii=False))
 
-        # 2. Zero-shot goal inference (standing pose + get-up from lying down)
-        env.reset(options={"rsi_prob": 0.0, "eval_mode": True})
-        goal_obs = env._compute_observations(add_noise=False)
-        z_goal_stand = policy.goal_inference(goal_obs)
+        # 2. Zero-shot goal inference (standing pose aligned with seq_length encoding + get-up from lying down)
+        stand_found = _find_clip_id(env.motion_lib.clip_names, "standing")
+        if stand_found is not None:
+            stand_mid, _ = stand_found
+            n_goal_f = max(1, eval_seq_len)
+            m_t = torch.full((n_goal_f,), stand_mid, dtype=torch.long, device=env.device)
+            f_t = torch.arange(n_goal_f, dtype=torch.long, device=env.device).clamp_max(
+                int(env.motion_lib.lengths[stand_mid].item()) - 1
+            )
+            ref_b = env.motion_lib.get_frame_batch(m_t, f_t)
+            ref_o = env.motion_lib.build_reference_observations(
+                ref_b, ang_vel_scale=env.ang_vel_scale, dof_vel_scale=env.dof_vel_scale
+            )
+            b_goal = policy.backward_map(policy.normalize_obs_eval(ref_o)).float().mean(dim=0, keepdim=True)
+            z_goal_stand = policy.project_z(b_goal)
+        else:
+            env.reset(options={"rsi_prob": 0.0, "eval_mode": True})
+            goal_obs = env._compute_observations(add_noise=False)
+            z_goal_stand = policy.goal_inference(goal_obs)
         res_goal = eval_fixed_z_case(
             env=env,
             policy=policy,
@@ -436,14 +453,30 @@ def main() -> None:
             n_use = min(args.reward_samples, n_total)
             idx = torch.linspace(0, n_total - 1, n_use).long()
             priv_sub = priv[idx]
-            # privileged_state layout: [root_lin_vel_b(3), root_height(1), local_body_pos(42), local_body_vel(42), state(50)]
+            # privileged_state layout: [root_lin_vel_b(3), root_height(1), local_body_pos/rot/vel, state(50)]
             # state layout inside privileged_state[-50:]: [q_rel(22), dq_scaled(22), proj_grav(3), ang_vel_scaled(3)]
             lin_vel_b = priv_sub[:, 0:3]
             root_h = priv_sub[:, 3]
+            q_rel = priv_sub[:, -50:-28]
             proj_grav = priv_sub[:, -6:-3]
             ang_vel_scaled = priv_sub[:, -3:]
             upright = (-proj_grav[:, 2]).clamp(0.0, 1.0)
             height_ok = torch.exp(-10.0 * (root_h - 0.42).square())
+            # Natural upper-body posture filter for zero-shot walking z inference:
+            # gently discourage tucked elbows (+1.4 rad), flared shoulder_roll/yaw, and L/R asymmetry
+            # while staying inside Q1 walking dataset elbow distribution ([0.77, 1.44], mean 1.07).
+            q_arm = q_rel[:, 14:22].to(device) + env.default_joint_pos[14:22]
+            sh_roll_err = (q_arm[:, 1] - 0.18).square() + (q_arm[:, 5] + 0.18).square()
+            sh_yaw_err = q_arm[:, 2].square() + q_arm[:, 6].square()
+            elbow_err = (q_arm[:, 3] - 0.90).square() + (q_arm[:, 7] - 0.90).square()
+            arm_sym_err = (
+                (q_arm[:, 1] + q_arm[:, 5]).square()
+                + (q_arm[:, 2] + q_arm[:, 6]).square()
+                + (q_arm[:, 3] - q_arm[:, 7]).square()
+            )
+            arm_natural_ok_dev = torch.exp(
+                -0.5 * (sh_roll_err + sh_yaw_err + 0.5 * elbow_err + 0.5 * arm_sym_err)
+            )
 
             # Pre-encode replay B(s') once on device for fast static & closed-loop z inference
             b_chunks: list[torch.Tensor] = []
@@ -494,6 +527,7 @@ def main() -> None:
                     (upright_dev**2)
                     * height_ok_dev
                     * moving_mask
+                    * arm_natural_ok_dev
                     * torch.exp(-25.0 * (lin_vel_b_dev[:, 0] - target_vx).square())
                     * torch.exp(-12.0 * lin_vel_b_dev[:, 1].square())
                 )
@@ -520,7 +554,8 @@ def main() -> None:
                     max_steps=args.max_steps,
                     out_dir=out_dir,
                     z_refresh_fn=refresh_fn,
-                    z_refresh_interval=8,
+                    z_refresh_interval=4,
+                    z_ema_alpha=0.3,
                 )
                 results.append(res_rew)
                 print(json.dumps(res_rew, ensure_ascii=False))

@@ -25,7 +25,15 @@ from omegaconf import DictConfig
 
 from rlinf.utils.logging import get_logger
 
-from .motion_lib import Q1MotionLib, quat_mul, quat_rotate_inverse
+from .motion_lib import (
+    Q1MotionLib,
+    calc_heading_quat_inv,
+    quat_conjugate,
+    quat_mul,
+    quat_rotate,
+    quat_rotate_inverse,
+    quat_to_tan_norm,
+)
 from .reset_sampler import BaseResetSampler, build_reset_sampler
 from .q1_spec import (
     Q1_DECIMATION,
@@ -48,7 +56,7 @@ class MJLabQ1BFMEnv(gym.Env):
       - ``state``: ``[N, 50]`` proprioception ``[q-q0, dq*scale, gravity_b, ang_vel_b*scale]``
       - ``last_action``: ``[N, 22]`` previous clipped policy action
       - ``history_actor``: ``[N, history_len * 72]`` newest-first history of ``[state, last_action]``
-      - ``privileged_state``: ``[N, 138]`` root lin vel, root height, local tracked body pos/vel, state
+      - ``privileged_state``: ``[N, 222]`` root lin vel, root height, heading-frame body pos/6D rot/vel, state
     """
 
     def __init__(
@@ -94,6 +102,11 @@ class MJLabQ1BFMEnv(gym.Env):
         self.rsi_prob = float(self.init_params.get("rsi_prob", 0.8))
         self.lie_down_init = bool(self.init_params.get("lie_down_init", False))
         self.lie_down_init_prob = float(self.init_params.get("lie_down_init_prob", 0.25))
+        self.push_robots = bool(self.init_params.get("push_robots", False))
+        self.push_interval_steps = max(1, int(self.init_params.get("push_interval_steps", 150)))
+        self.max_push_vel_xy = float(self.init_params.get("max_push_vel_xy", 0.4))
+        self._eval_mode = False
+        self._push_step_counter = 0
         self.terminate_on_fall = bool(self.init_params.get("terminate_on_fall", False))
         self.min_root_height = float(self.init_params.get("min_root_height", 0.20))
         self.max_tilt_cos = float(self.init_params.get("min_upright_cos", 0.15))
@@ -110,15 +123,42 @@ class MJLabQ1BFMEnv(gym.Env):
 
         # Build MJLab scene + MuJoCo-Warp simulation on self._device
         from mjlab.scene import Scene, SceneCfg
+        from mjlab.sensor import ContactMatch, ContactSensorCfg
         from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
         from mjlab.terrains import TerrainEntityCfg
 
         entity_cfg = build_q1_entity_cfg(self.asset_root)
+        feet_contact_cfg = ContactSensorCfg(
+            name="feet_contact",
+            primary=ContactMatch(
+                mode="body",
+                pattern=("left_ankle_roll_link", "right_ankle_roll_link"),
+                entity="robot",
+            ),
+            fields=("found", "force"),
+            reduce="netforce",
+        )
+        undesired_contact_cfg = ContactSensorCfg(
+            name="undesired_contact",
+            primary=ContactMatch(
+                mode="body",
+                pattern=(
+                    "pelvis",
+                    "torso_link",
+                    ".*_hip_.*_link",
+                    ".*_shoulder_.*_link",
+                ),
+                entity="robot",
+            ),
+            fields=("found", "force"),
+            reduce="netforce",
+        )
         scene_cfg = SceneCfg(
             num_envs=self.num_envs,
             env_spacing=2.5,
             terrain=TerrainEntityCfg(terrain_type="plane"),
             entities={"robot": entity_cfg},
+            sensors=(feet_contact_cfg, undesired_contact_cfg),
         )
         nconmax = int(self.init_params.get("nconmax", 48))
         njmax = int(self.init_params.get("njmax", 128))
@@ -144,6 +184,14 @@ class MJLabQ1BFMEnv(gym.Env):
             self.sim.set_sensor_context(self.scene.sensor_context)
 
         self.robot = self.scene.entities["robot"]
+        self.feet_contact_sensor = self.scene.sensors["feet_contact"]
+        self.undesired_contact_sensor = self.scene.sensors["undesired_contact"]
+        self._gravity_vec = torch.tensor(
+            [[0.0, 0.0, -1.0]], dtype=torch.float32, device=self._device
+        ).expand(self.num_envs, 3)
+        self._forward_vec = torch.tensor(
+            [[1.0, 0.0, 0.0]], dtype=torch.float32, device=self._device
+        ).expand(self.num_envs, 3)
         if tuple(self.robot.joint_names) != self.profile.joint_names:
             raise ValueError(
                 f"MJLab robot joint order {tuple(self.robot.joint_names)} "
@@ -183,6 +231,7 @@ class MJLabQ1BFMEnv(gym.Env):
         jnt_hard_high = []
         jnt_lower = []
         jnt_upper = []
+        soft_limit_ratio = float(self.init_params.get("soft_dof_pos_limit", 0.95))
         for jname in self.profile.joint_names:
             jid = mj_joint_names.get(f"robot/{jname}", mj_joint_names.get(jname))
             if jid is None:
@@ -191,7 +240,7 @@ class MJLabQ1BFMEnv(gym.Env):
             jnt_hard_low.append(float(lo))
             jnt_hard_high.append(float(hi))
             mid = 0.5 * (lo + hi)
-            half = 0.45 * (hi - lo)
+            half = 0.5 * soft_limit_ratio * (hi - lo)
             jnt_lower.append(mid - half)
             jnt_upper.append(mid + half)
         self.hard_dof_pos_low = torch.tensor(
@@ -206,12 +255,39 @@ class MJLabQ1BFMEnv(gym.Env):
         self.soft_dof_pos_high = torch.tensor(
             jnt_upper, dtype=torch.float32, device=self._device
         )
-        if self.action_scale_mode == "joint_range":
-            span = torch.maximum(
-                (self.hard_dof_pos_high - self.default_joint_pos).abs(),
-                (self.default_joint_pos - self.hard_dof_pos_low).abs(),
-            ).clamp(min=0.25, max=3.2)
-            self.action_scale_vec = span
+        if self.action_scale_mode == "ufo_effort_kp":
+            # Symmetric UFO scaling: a_env = a_raw * normalize_action_to,
+            # q_target = q0 + a_env * action_scale * (effort_limit / kp).
+            self.normalize_action_to = float(
+                self.init_params.get("normalize_action_to", 5.0)
+            )
+            effort_limit = torch.tensor(
+                self.profile.effort_limit, dtype=torch.float32, device=self._device
+            )
+            kp = torch.tensor(
+                self.profile.kp, dtype=torch.float32, device=self._device
+            ).clamp_min(1e-6)
+            self.action_scale_vec = (
+                self.action_scale * (effort_limit / kp) * self.normalize_action_to
+            )
+            self.action_scale_pos = self.action_scale_vec
+            self.action_scale_neg = self.action_scale_vec
+        else:
+            self.normalize_action_to = 1.0
+        if self.action_scale_mode == "ufo_effort_kp":
+            pass
+        elif self.action_scale_mode == "joint_range":
+            # Asymmetric piecewise-linear mapping from home_pos to [hard_low, hard_high]:
+            # a=0 -> home_pos, a=+1 -> hard_high, a=-1 -> hard_low (0% deadzone on knee/elbow/shoulder).
+            self.action_scale_pos = (
+                self.hard_dof_pos_high - self.default_joint_pos
+            ).clamp(min=0.25, max=2.4)
+            self.action_scale_neg = (
+                self.default_joint_pos - self.hard_dof_pos_low
+            ).clamp(min=0.25, max=2.4)
+            self.action_scale_vec = torch.maximum(
+                self.action_scale_pos, self.action_scale_neg
+            )
         elif self.action_scale_mode == "split":
             lower_scale = float(self.init_params.get("lower_action_scale", 0.5))
             upper_scale = float(self.init_params.get("upper_action_scale", 0.8))
@@ -219,23 +295,37 @@ class MJLabQ1BFMEnv(gym.Env):
             self.action_scale_vec = torch.tensor(
                 scales, dtype=torch.float32, device=self._device
             )
+            self.action_scale_pos = self.action_scale_vec
+            self.action_scale_neg = self.action_scale_vec
         elif self.action_scale_mode == "per_joint_q1":
-            # Relax hip_pitch & knee flexion for floor get-up while keeping ankles/hips/arms smooth.
-            hip_knee_scale = float(
-                self.init_params.get("hip_pitch_knee_action_scale", 1.4)
+            # Cover full floor get-up range on hip_pitch/knee/elbow/shoulder_pitch while
+            # capping asymmetric directions to hard limits (zero deadzone, low soft-limit hit).
+            hip_knee_elbow_scale = float(
+                self.init_params.get("hip_pitch_knee_action_scale", 2.4)
+            )
+            shoulder_pitch_scale = float(
+                self.init_params.get("shoulder_pitch_action_scale", 1.8)
             )
             lower_scale = float(self.init_params.get("lower_action_scale", 0.7))
-            upper_scale = float(self.init_params.get("upper_action_scale", 0.8))
-            hip_knee_names = {
+            upper_scale = float(self.init_params.get("upper_action_scale", 1.3))
+            hip_knee_elbow_names = {
                 "left_hip_pitch_joint",
                 "right_hip_pitch_joint",
                 "left_knee_joint",
                 "right_knee_joint",
+                "left_elbow_joint",
+                "right_elbow_joint",
+            }
+            shoulder_pitch_names = {
+                "left_shoulder_pitch_joint",
+                "right_shoulder_pitch_joint",
             }
             scales = []
             for idx, jname in enumerate(self.profile.joint_names):
-                if jname in hip_knee_names:
-                    scales.append(hip_knee_scale)
+                if jname in hip_knee_elbow_names:
+                    scales.append(hip_knee_elbow_scale)
+                elif jname in shoulder_pitch_names:
+                    scales.append(shoulder_pitch_scale)
                 elif idx < 12:
                     scales.append(lower_scale)
                 else:
@@ -243,10 +333,20 @@ class MJLabQ1BFMEnv(gym.Env):
             self.action_scale_vec = torch.tensor(
                 scales, dtype=torch.float32, device=self._device
             )
+            self.action_scale_pos = torch.minimum(
+                self.action_scale_vec,
+                (self.hard_dof_pos_high - self.default_joint_pos).clamp(min=0.25),
+            )
+            self.action_scale_neg = torch.minimum(
+                self.action_scale_vec,
+                (self.default_joint_pos - self.hard_dof_pos_low).clamp(min=0.25),
+            )
         else:
             self.action_scale_vec = torch.full(
                 (Q1_NUM_DOF,), self.action_scale, dtype=torch.float32, device=self._device
             )
+            self.action_scale_pos = self.action_scale_vec
+            self.action_scale_neg = self.action_scale_vec
 
         # Motion library for RSI and expert trajectory construction
         cat_weights = self.init_params.get("category_weights", None)
@@ -275,7 +375,7 @@ class MJLabQ1BFMEnv(gym.Env):
         self.action_dim = Q1_NUM_DOF  # 22
         self.step_obs_dim = self.state_dim + self.action_dim  # 72
         self.history_dim = self.history_len * self.step_obs_dim
-        self.privileged_dim = 3 + 1 + len(Q1_TRACKED_BODIES) * 6 + self.state_dim  # 138
+        self.privileged_dim = 3 + 1 + len(Q1_TRACKED_BODIES) * 12 + self.state_dim  # 222
 
         self.single_observation_space = gym.spaces.Dict(
             {
@@ -312,6 +412,7 @@ class MJLabQ1BFMEnv(gym.Env):
             dtype=torch.float32,
             device=self._device,
         )
+        self._last_actor_state: torch.Tensor | None = None
         self._is_rsi_episode = torch.zeros(
             self.num_envs, dtype=torch.bool, device=self._device
         )
@@ -355,21 +456,34 @@ class MJLabQ1BFMEnv(gym.Env):
             actor_state = clean_state
 
         body_pos_w = data.body_link_pos_w[:, self.tracked_body_ids, :]
+        body_quat_w = data.body_link_quat_w[:, self.tracked_body_ids, :]
         body_vel_w = data.body_link_lin_vel_w[:, self.tracked_body_ids, :]
         rel_body_pos_w = body_pos_w - root_pos[:, None, :]
-        q_exp = root_quat[:, None, :].expand(-1, len(Q1_TRACKED_BODIES), -1)
-        local_body_pos = quat_rotate_inverse(q_exp, rel_body_pos_w).reshape(
+        heading_rot_inv = calc_heading_quat_inv(root_quat)
+        hq_exp = heading_rot_inv[:, None, :].expand(-1, len(Q1_TRACKED_BODIES), -1)
+        local_body_pos = quat_rotate(hq_exp, rel_body_pos_w).reshape(
             self.num_envs, -1
         )
-        local_body_vel = quat_rotate_inverse(q_exp, body_vel_w).reshape(
+        local_body_rot = quat_to_tan_norm(quat_mul(hq_exp, body_quat_w)).reshape(
+            self.num_envs, -1
+        )
+        local_body_vel = quat_rotate(hq_exp, body_vel_w).reshape(
             self.num_envs, -1
         )
         root_height = root_pos[:, 2:3]
 
         privileged_state = torch.cat(
-            [root_lin_vel_b, root_height, local_body_pos, local_body_vel, clean_state],
+            [
+                root_lin_vel_b,
+                root_height,
+                local_body_pos,
+                local_body_rot,
+                local_body_vel,
+                clean_state,
+            ],
             dim=-1,
         )
+        self._last_actor_state = actor_state.detach()
         return {
             "state": actor_state,
             "last_action": self.last_action.clone(),
@@ -391,6 +505,7 @@ class MJLabQ1BFMEnv(gym.Env):
         rsi_prob: float | None = None,
         fixed_motion_ids: torch.Tensor | None = None,
         fixed_frame_offsets: torch.Tensor | None = None,
+        eval_mode: bool = False,
     ) -> None:
         """Reset a subset of environments with optional RSI or explicit reference frames."""
         n = int(env_ids.numel())
@@ -435,26 +550,28 @@ class MJLabQ1BFMEnv(gym.Env):
                 root_ang_vel[rsi_idx] = ref.root_ang_vel_w
                 dof_pos[rsi_idx] = ref.dof_pos
                 dof_vel[rsi_idx] = ref.dof_vel
-            if self.lie_down_init and self.lie_down_init_prob > 0.0:
+            if (not eval_mode) and self.lie_down_init and self.lie_down_init_prob > 0.0:
                 lie_mask = (
                     torch.rand((n,), device=self._device, generator=self._rng)
                     < self.lie_down_init_prob
                 )
                 if lie_mask.any():
                     lie_idx = torch.nonzero(lie_mask, as_tuple=False).squeeze(-1)
-                    # UFO-style +/-90 deg roll onto floor so policy practices get-up from lying poses.
+                    n_lie = int(lie_idx.numel())
+                    # Mix +/-90 deg pitch (supine/prone, matching official_getUp) and +/-90 deg roll (side-lying).
                     signs = torch.where(
-                        torch.rand((int(lie_idx.numel()),), device=self._device, generator=self._rng)
-                        < 0.5,
-                        torch.ones(int(lie_idx.numel()), device=self._device),
-                        -torch.ones(int(lie_idx.numel()), device=self._device),
+                        torch.rand((n_lie,), device=self._device, generator=self._rng) < 0.5,
+                        torch.ones(n_lie, device=self._device),
+                        -torch.ones(n_lie, device=self._device),
+                    )
+                    use_pitch = (
+                        torch.rand((n_lie,), device=self._device, generator=self._rng) < 0.5
                     )
                     half_ang = signs * (0.25 * float(np.pi))
-                    rot_q = torch.zeros(
-                        (int(lie_idx.numel()), 4), dtype=torch.float32, device=self._device
-                    )
+                    rot_q = torch.zeros((n_lie, 4), dtype=torch.float32, device=self._device)
                     rot_q[:, 0] = torch.cos(half_ang)
-                    rot_q[:, 1] = torch.sin(half_ang)
+                    rot_q[:, 1] = torch.where(use_pitch, torch.zeros_like(half_ang), torch.sin(half_ang))
+                    rot_q[:, 2] = torch.where(use_pitch, torch.sin(half_ang), torch.zeros_like(half_ang))
                     root_quat[lie_idx] = quat_mul(rot_q, root_quat[lie_idx])
                     root_pos[lie_idx, 2] = 0.22
                     root_lin_vel[lie_idx] = 0.0
@@ -483,56 +600,108 @@ class MJLabQ1BFMEnv(gym.Env):
             self._rng.manual_seed(int(seed))
         opts = options or {}
         all_ids = torch.arange(self.num_envs, dtype=torch.long, device=self._device)
+        eval_mode = bool(opts.get("eval_mode", False))
+        self._eval_mode = eval_mode
         self.reset_envs(
             all_ids,
             rsi_prob=opts.get("rsi_prob"),
             fixed_motion_ids=opts.get("motion_ids"),
             fixed_frame_offsets=opts.get("frame_offsets"),
+            eval_mode=eval_mode,
         )
-        obs = self._compute_observations(add_noise=not opts.get("eval_mode", False))
+        obs = self._compute_observations(add_noise=not eval_mode)
         return obs, {}
 
     def _compute_aux_rewards(
         self, clipped_action: torch.Tensor
     ) -> dict[str, torch.Tensor]:
+        """Compute raw non-negative auxiliary penalty terms strictly aligned with UFO.
+
+        Matches ``ufo/envs/rewards.py:compute_aux_rewards`` so agent-side negative
+        ``AUX_REWARD_SCALES`` and ``EMA(translate=False, scale=True)`` apply identically.
+        """
         data = self.robot.data
         q = data.joint_pos
-        dq = data.joint_vel
         torques = data.actuator_force
 
-        action_rate = -torch.sum((clipped_action - self.prev_action).square(), dim=-1)
-        action_smoothness = -torch.sum(
-            (clipped_action - 2.0 * self.prev_action + self.prev2_action).square(),
+        # Real MuJoCo net contact forces in global frame (N): [N, 2, 3] and [N, P, 3]
+        feet_force = self.feet_contact_sensor.data.force
+        assert feet_force is not None
+        undesired_force = self.undesired_contact_sensor.data.force
+        assert undesired_force is not None
+        # MuJoCo netforce points primary -> secondary (foot -> ground is -z), so check |fz| > 1.0 N.
+        foot_contact_z = (torch.abs(feet_force[:, :, 2]) > 1.0).float()
+
+        # UFO: aux["penalty_torques"] = sum(torques^2)
+        penalty_torques = torch.sum(torch.square(torques), dim=-1)
+        # UFO: aux["penalty_action_rate"] = sum((last_actions - actions)^2) in scaled action space
+        penalty_action_rate = torch.sum(
+            torch.square((self.prev_action - clipped_action) * self.normalize_action_to),
             dim=-1,
         )
-        action_l2 = -torch.sum(clipped_action.square(), dim=-1)
-        dof_acc = -torch.sum(((dq - self.prev_dof_vel) / self.dt).square(), dim=-1) * 1e-6
-        low_excess = (self.soft_dof_pos_low - q).clamp_min(0.0)
-        high_excess = (q - self.soft_dof_pos_high).clamp_min(0.0)
-        dof_pos_limits = -torch.sum(low_excess + high_excess, dim=-1)
-        torque_norm = (torques / self.effort_limit.clamp_min(1.0)).square().sum(dim=-1)
-        energy = -torch.sum(torch.abs(torques * dq), dim=-1) * 1e-3
-        # Foot stability penalties (UFO-aligned: penalize ankle roll & ground slippage without hindering getup)
-        ankle_roll = -torch.sum(q[:, self.ankle_roll_dof_ids].square(), dim=-1)
-        foot_pos_w = data.body_link_pos_w[:, self.foot_body_ids, :]
-        foot_vel_w = data.body_link_lin_vel_w[:, self.foot_body_ids, :]
-        foot_in_contact = (foot_pos_w[..., 2] < 0.08).float()
-        feet_slip = -torch.sum(
-            torch.linalg.norm(foot_vel_w[..., :2], dim=-1) * foot_in_contact,
+        # UFO: aux["limits_dof_pos"] = sum((-(q - lower).clip(max=0)) + ((q - upper).clip(min=0)))
+        limits_dof_pos = torch.sum(
+            (-(q - self.soft_dof_pos_low).clamp(max=0.0))
+            + ((q - self.soft_dof_pos_high).clamp(min=0.0)),
             dim=-1,
         )
-        # Upright bonus: projected_gravity_b[:, 2] == -1 when upright
+        # UFO: aux["limits_torque"] = sum((|torques| - soft_torque_limit).clip(min=0))
+        limits_torque = torch.sum(
+            (torch.abs(torques) - self.effort_limit * 0.9).clamp(min=0.0), dim=-1
+        )
+        # UFO: aux["penalty_undesired_contact"] = any(|contact[:, penalised, :]| > 1.0).float()
+        penalty_undesired_contact = torch.any(
+            torch.abs(undesired_force) > 1.0, dim=(1, 2)
+        ).float()
+        # UFO: aux["penalty_ankle_roll"] = sum(left_ankle_roll^2 + right_ankle_roll^2)
+        penalty_ankle_roll = torch.sum(
+            torch.square(q[:, self.ankle_roll_dof_ids]), dim=-1
+        )
+        # UFO: aux["penalty_feet_ori"] = sqrt(sum(left_grav[:, :2]^2)) * contact_l + right
+        left_quat = data.body_link_quat_w[:, self.foot_body_ids[0]]
+        right_quat = data.body_link_quat_w[:, self.foot_body_ids[1]]
+        left_gravity = quat_rotate_inverse(left_quat, self._gravity_vec)
+        right_gravity = quat_rotate_inverse(right_quat, self._gravity_vec)
+        penalty_feet_ori = (
+            torch.sum(torch.square(left_gravity[:, :2]), dim=-1)
+            .clamp_min(1e-12)
+            .sqrt()
+            * foot_contact_z[:, 0]
+            + torch.sum(torch.square(right_gravity[:, :2]), dim=-1)
+            .clamp_min(1e-12)
+            .sqrt()
+            * foot_contact_z[:, 1]
+        )
+        # UFO: aux["penalty_slippage"] = sum(||foot_vel_xy|| * (||contact_foot|| > 1.0))
+        foot_vel_xy = data.body_link_lin_vel_w[:, self.foot_body_ids, :2]
+        foot_any_contact = (torch.linalg.norm(feet_force, dim=-1) > 1.0).float()
+        penalty_slippage = torch.sum(
+            torch.linalg.norm(foot_vel_xy, dim=-1) * foot_any_contact, dim=-1
+        )
+        # UFO: aux["feet_heading_alignment"] = |wrap(yaw_l - yaw_root)| + |wrap(yaw_r - yaw_root)|
+        fwd_left = quat_rotate_inverse(quat_conjugate(left_quat), self._forward_vec)
+        fwd_right = quat_rotate_inverse(quat_conjugate(right_quat), self._forward_vec)
+        fwd_root = quat_rotate_inverse(
+            quat_conjugate(data.root_link_quat_w), self._forward_vec
+        )
+        heading_root = torch.atan2(fwd_root[:, 1], fwd_root[:, 0])
+        diff_l = torch.atan2(fwd_left[:, 1], fwd_left[:, 0]) - heading_root
+        diff_r = torch.atan2(fwd_right[:, 1], fwd_right[:, 0]) - heading_root
+        diff_l = torch.atan2(torch.sin(diff_l), torch.cos(diff_l))
+        diff_r = torch.atan2(torch.sin(diff_r), torch.cos(diff_r))
+        feet_heading_alignment = torch.abs(diff_l) + torch.abs(diff_r)
+
         upright = (-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0)
         return {
-            "action_rate": action_rate,
-            "action_smoothness": action_smoothness,
-            "action_l2": action_l2,
-            "dof_acc": dof_acc,
-            "dof_pos_limits": dof_pos_limits,
-            "torque_l2": -torque_norm,
-            "energy": energy,
-            "ankle_roll": ankle_roll,
-            "feet_slip": feet_slip,
+            "penalty_torques": penalty_torques,
+            "penalty_action_rate": penalty_action_rate,
+            "limits_dof_pos": limits_dof_pos,
+            "limits_torque": limits_torque,
+            "penalty_undesired_contact": penalty_undesired_contact,
+            "penalty_feet_ori": penalty_feet_ori,
+            "penalty_ankle_roll": penalty_ankle_roll,
+            "penalty_slippage": penalty_slippage,
+            "feet_heading_alignment": feet_heading_alignment,
             "upright": upright,
         }
 
@@ -550,9 +719,14 @@ class MJLabQ1BFMEnv(gym.Env):
         else:
             actions = actions.to(device=self._device, dtype=torch.float32)
 
-        # Record pre-step state into history before advancing simulation
-        pre_obs = self._compute_observations(add_noise=True)
-        self._push_history(pre_obs["state"], self.last_action)
+        # Record the exact pre-step actor state into history (noise-free in eval_mode)
+        add_noise = not self._eval_mode
+        pre_state = (
+            self._last_actor_state
+            if self._last_actor_state is not None
+            else self._compute_observations(add_noise=add_noise)["state"]
+        )
+        self._push_history(pre_state, self.last_action)
         self.prev_dof_vel.copy_(self.robot.data.joint_vel)
 
         clipped = torch.clamp(actions, -self.action_clip, self.action_clip)
@@ -560,8 +734,13 @@ class MJLabQ1BFMEnv(gym.Env):
         self.prev_action.copy_(self.last_action)
         self.last_action.copy_(clipped)
 
+        action_delta = torch.where(
+            clipped >= 0.0,
+            clipped * self.action_scale_pos,
+            clipped * self.action_scale_neg,
+        )
         q_target = torch.clamp(
-            self.default_joint_pos + clipped * self.action_scale_vec,
+            self.default_joint_pos + action_delta,
             self.hard_dof_pos_low,
             self.hard_dof_pos_high,
         )
@@ -575,8 +754,31 @@ class MJLabQ1BFMEnv(gym.Env):
         self.scene.update(dt=0.0)
 
         self.episode_length_buf += 1
+        self._push_step_counter += 1
+        if (
+            self.push_robots
+            and (not self._eval_mode)
+            and self.max_push_vel_xy > 0.0
+            and (self._push_step_counter % self.push_interval_steps == 0)
+        ):
+            # UFO-style random horizontal velocity push to harden walking & dancing balance.
+            pos_w = self.robot.data.root_link_pos_w.clone()
+            quat_w = self.robot.data.root_link_quat_w.clone()
+            lin_v = self.robot.data.root_link_lin_vel_w.clone()
+            ang_v = self.robot.data.root_link_ang_vel_w.clone()
+            delta_xy = (
+                torch.rand((self.num_envs, 2), device=self._device, generator=self._rng)
+                * 2.0
+                - 1.0
+            ) * self.max_push_vel_xy
+            lin_v[:, :2] = lin_v[:, :2] + delta_xy
+            self.robot.write_root_state_to_sim(
+                torch.cat([pos_w, quat_w, lin_v, ang_v], dim=-1)
+            )
+            self.sim.forward()
+            self.scene.update(dt=0.0)
 
-        next_obs = self._compute_observations(add_noise=True)
+        next_obs = self._compute_observations(add_noise=add_noise)
         aux_rewards = self._compute_aux_rewards(clipped)
 
         data = self.robot.data
@@ -621,7 +823,7 @@ class MJLabQ1BFMEnv(gym.Env):
         if self.auto_reset and done.any():
             done_ids = torch.nonzero(done, as_tuple=False).squeeze(-1)
             self.reset_envs(done_ids)
-            next_obs = self._compute_observations(add_noise=True)
+            next_obs = self._compute_observations(add_noise=add_noise)
 
         reward = aux_rewards["upright"]
         return next_obs, reward, terminated, truncated, info

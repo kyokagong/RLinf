@@ -129,7 +129,11 @@ class BFMZeroTrainerCore:
         self.train_goal_ratio = float(train_goal_ratio)
         self.expert_asm_ratio = float(expert_asm_ratio)
         self.stddev_clip = float(stddev_clip)
-        self.clip_grad_norm = clip_grad_norm
+        self.clip_grad_norm = (
+            None
+            if (clip_grad_norm is None or float(clip_grad_norm) <= 0.0)
+            else float(clip_grad_norm)
+        )
         self.use_bf16_amp = bool(use_bf16_amp) and self.device.type == "cuda"
         self.distributed = bool(distributed)
         self.seq_length = max(1, int(seq_length))
